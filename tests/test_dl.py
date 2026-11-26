@@ -1452,10 +1452,10 @@ def test_gauge_splits_the_bar_into_full_and_empty_cells() -> None:
 
     filled, empty = _gauge(50, 10)
     assert (len(filled), len(empty)) == (5, 5)
-    assert set(filled) == {"█"} and set(empty) == {"━"}
+    assert set(filled) == {"━"} and set(empty) == {"─"}
     # Clamped at both ends: a task can report more bytes than it announced.
-    assert _gauge(120, 8) == ("█" * 8, "")
-    assert _gauge(-5, 8) == ("", "━" * 8)
+    assert _gauge(120, 8) == ("━" * 8, "")
+    assert _gauge(-5, 8) == ("", "─" * 8)
 
 
 def test_progress_file_row_has_a_gauge_and_a_spinner() -> None:
@@ -1469,7 +1469,7 @@ def test_progress_file_row_has_a_gauge_and_a_spinner() -> None:
     bar.chunk(task_id, 512)
     lines = next(iter(bar._progress.get_renderables())).plain.split("\n")
     row = lines[1]
-    assert "█" in row and "━" in row
+    assert "━" in row and "─" in row
     assert "50%" in row
     # The gauge sits next to the percentage, not pushed to the far right.
     assert "50% │" in row
@@ -1498,7 +1498,13 @@ def test_progress_rows_share_one_column_layout() -> None:
     rows = next(iter(bar._progress.get_renderables())).plain.split("\n")[1:]
 
     def columns(row: str) -> list[int]:
-        return [row.index(mark) for mark in ("[", "]", "│", "│", "│")]
+        positions: list[int] = []
+        start = 0
+        for _ in range(3):
+            idx = row.index("│", start)
+            positions.append(idx)
+            start = idx + 1
+        return positions
 
     assert len(rows) == 2
     assert columns(rows[0]) == columns(rows[1])

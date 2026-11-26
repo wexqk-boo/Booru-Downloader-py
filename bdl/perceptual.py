@@ -29,7 +29,10 @@ def phash_of_file(path: Path) -> str | None:
         from PIL import Image
 
         with Image.open(path) as image:
-            image.load()
+            if image.mode == "P" or "transparency" in image.info:
+                image = image.convert("RGBA")
+            else:
+                image.load()
             return str(imagehash.phash(image))
     except Exception as exc:  # a decoder failure only means "no hash"
         LOG.debug("no perceptual hash for %s: %s", path, exc)

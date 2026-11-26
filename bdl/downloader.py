@@ -124,9 +124,9 @@ def _spinner() -> str:
 
 
 def _gauge(pct: float, width: int) -> tuple[str, str]:
-    """Split a bar into its filled and empty halves, both one cell per step."""
+    """Тонкая линия прогресса: заполненная `━` и пустая `─`."""
     filled = max(0, min(width, round(pct / 100 * width)))
-    return "█" * filled, "━" * (width - filled)
+    return "━" * filled, "─" * (width - filled)
 
 
 def _clip(text: str, width: int) -> str:
@@ -185,12 +185,25 @@ class _TransferDisplay(Progress):
     def get_renderables(self) -> Iterable[RenderableType]:
         width = self._width()
         lines: list[Text] = []
+        file_tasks: list[Task] = []
         for task in self.tasks:
             if not task.visible:
                 continue
-            line = self._aggregate_line(task, width) if task.fields.get("aggregate") else self._file_line(task, width)
+            if task.fields.get("aggregate"):
+                line = self._aggregate_line(task, width)
+                line.truncate(width)
+                lines.append(line)
+            else:
+                file_tasks.append(task)
+
+        max_rows = 6
+        for task in file_tasks[:max_rows]:
+            line = self._file_line(task, width)
             line.truncate(width)
             lines.append(line)
+        if len(file_tasks) > max_rows:
+            extra = len(file_tasks) - max_rows
+            lines.append(Text(f"  … и ещё {extra} в загрузке", style="dim"))
         yield Text("\n").join(lines) if lines else Text("")
 
     def _file_line(self, task: Task, width: int) -> Text:
@@ -199,18 +212,17 @@ class _TransferDisplay(Progress):
         filled, empty = _gauge(pct, _BAR_CELLS)
         speed = float(task.fields.get("speed", 0.0))
         sizes = f"{_num(task.completed)} / {_num(total)}"
-        eta = ""
         if speed > 0 and total > task.completed:
-            eta = f" {_fmt_duration((total - task.completed) / speed)}"
-        fixed = 2 + (_BAR_CELLS + 3) + 4 + 3 + _SPEED_CELLS + 3 + cell_len(sizes) + len(eta) + 3
+            eta = f" {_fmt_duration((total - task.completed) / speed):>5}"
+        else:
+            eta = "      "
+        fixed = 2 + _BAR_CELLS + 1 + 4 + 3 + _SPEED_CELLS + 3 + cell_len(sizes) + len(eta) + 3
         name_width = max(8, width - fixed)
         bar_color = "green" if pct >= 100 else "cyan"
         return Text.assemble(
             ("✔ " if pct >= 100 else _spinner() + " ", bar_color),
-            ("[", "grey37"),
             (filled, bar_color),
-            (empty, "grey37"),
-            ("]", "grey37"),
+            (empty, "grey30"),
             " ",
             (f"{pct:>3.0f}%", bar_color if pct >= 100 else ""),
             (" │ ", "grey37"),
@@ -231,10 +243,8 @@ class _TransferDisplay(Progress):
         lead = "✔ " if pct >= 100 else _spinner() + " "
         line = Text.assemble(
             (lead, bar_color),
-            ("[", "grey37"),
             (filled, bar_color),
-            (empty, "grey37"),
-            ("]", "grey37"),
+            (empty, "grey30"),
             " ",
             (f"{pct:>3.0f}%", f"bold {bar_color}"),
             " ",
