@@ -346,6 +346,19 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_migrate_layout)
 
     sp = sub.add_parser(
+        "dedupe",
+        parents=[_common_parser()],
+        help="find and optionally remove duplicate files (sha256 + pHash) in the library",
+        conflict_handler="resolve",
+    )
+    sp.add_argument("--out", default=None, help="library root (default: the configured output folder)")
+    sp.add_argument("--delete", action="store_true", help="delete duplicates (default: dry-run report only)")
+    sp.add_argument("--exact-only", action="store_true", help="only check exact sha256 duplicates (skip pHash)")
+    sp.add_argument("--threshold", type=int, default=8, help="max Hamming distance for pHash (default: 8)")
+    sp.add_argument("--json", action="store_true", help="machine readable output")
+    sp.set_defaults(func=cmd_dedupe)
+
+    sp = sub.add_parser(
         "tui", parents=[_common_parser()], help="interactive wizard (questionary)", conflict_handler="resolve"
     )
     _add_batch_args(sp)
@@ -808,7 +821,7 @@ async def cmd_tui(args: argparse.Namespace) -> int:
     from .tui import run_wizard
 
     try:
-        answers = await run_wizard()
+        answers = await run_wizard(offer_presets=True)
     except RuntimeError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -958,6 +971,64 @@ async def cmd_prune_stale(args: argparse.Namespace) -> int:
     for source, count in sorted(result.items()):
         print(f"  {source}: {count}")
     return 0
+
+
+async def cmd_dedupe(args: argparse.Namespace) -> int:
+    from . import dedupe
+
+    out_root = Path(args.out).expanduser() if args.out else default_out_dir()
+    if not out_root.is_dir():
+        message = f"nothing to dedupe: {out_root} is not a directory"
+        print(jsonlib.dumps({"error": message}) if args.json else message, file=sys.stderr)
+        return 2
+
+    report = dedupe.scan_library(
+        out_root,
+        use_phash=not args.exact_only,
+        threshold=max(0, args.threshold),
+    )
+    dedupe.apply_dedupe(report, delete=args.delete)
+
+    pruned = 0
+    if args.delete and report.deleted:
+        db = Database(args.db or default_db_path())
+        await db.open()
+        try:
+            res = await db.prune_stale(dry_run=False, under=out_root)
+            pruned = res.get("total", 0)
+        finally:
+            await db.close()
+
+    summary = {
+        "root": str(out_root),
+        "dry_run": not args.delete,
+        "scanned": report.scanned,
+        "groups": len(report.groups),
+        "duplicates": report.duplicate_count,
+        "reclaimable_bytes": report.reclaimable_bytes,
+        "deleted": len(report.deleted),
+        "failed": len(report.failed),
+        "db_rows_pruned": pruned,
+    }
+    if args.json:
+        print(jsonlib.dumps(summary, ensure_ascii=False, indent=2))
+        return 0 if not report.failed else 1
+
+    mode = "deleted" if args.delete else "found (dry-run)"
+    print(
+        f"Dedupe: scanned {report.scanned} files, {mode} {report.duplicate_count} duplicates "
+        f"in {len(report.groups)} groups ({fmt_bytes(report.reclaimable_bytes)})"
+    )
+    for group in report.groups[:10]:
+        print(f"  keep: {group.keeper.name} ({fmt_bytes(group.keeper_size)})")
+        for dup in group.duplicates:
+            tag = "exact" if dup.kind == "exact" else f"pHash d={dup.distance}"
+            print(f"    - {dup.path.name} ({fmt_bytes(dup.size)}, {tag})")
+    if len(report.groups) > 10:
+        print(f"  ... and {len(report.groups) - 10} more groups")
+    if pruned:
+        print(f"  database rows pruned: {pruned}")
+    return 0 if not report.failed else 1
 
 
 async def cmd_migrate_layout(args: argparse.Namespace) -> int:

@@ -75,5 +75,11 @@
   "tui.blacklist_user_header": "My saved tags",
   "tui.blacklist_builtin_header": "Built-in tags",
   "tui.blacklist_back": "Enter to go back",
-  "tui.blacklist_empty_user": "  (empty)"
+  "tui.blacklist_empty_user": "  (empty)",
+  "tui.preset_select": "Search presets",
+  "tui.preset_new": "✨ New search",
+  "tui.preset_delete": "🗑 Delete preset",
+  "tui.preset_delete_pick": "Which preset to delete",
+  "tui.preset_save": "Save this search as a preset?",
+  "tui.preset_name": "Preset name"
 }

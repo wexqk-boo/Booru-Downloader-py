@@ -29,6 +29,7 @@ from ..config import (
 from ..filters import AVATAR_ASPECT, WALLPAPER_ASPECT, parse_aspect_range
 from ..i18n import t
 from ..providers import ALL, PROVIDERS
+from . import presets as preset_store
 from . import style
 
 if TYPE_CHECKING:
@@ -531,12 +532,47 @@ def _print_summary(answers: dict[str, Any]) -> None:
         console.print(f"  [dim]{t('tui.summary_blacklist'):<{width}}[/]  {shown}")
 
 
-async def run_wizard(defaults: dict[str, Any] | None = None) -> dict[str, Any] | None:
+async def _pick_preset(q: ModuleType) -> dict[str, Any]:
+    """Предлагает выбрать сохранённый пресет или начать новый поиск."""
+    while True:
+        saved = preset_store.load_presets()
+        if not saved:
+            return {}
+        choices = [q.Choice(title=t("tui.preset_new"), value="__new__")]
+        for name, item in saved.items():
+            tags = str(item.get("tags") or "-")
+            sources = ", ".join(item.get("sources") or []) or ALL
+            choices.append(q.Choice(title=f"⚡ {name} ({sources}: {tags})", value=name))
+        choices.append(q.Choice(title=t("tui.preset_delete"), value="__delete__"))
+
+        picked = await q.select(
+            t("tui.preset_select"),
+            choices=choices,
+            default="__new__",
+            style=style.build_style(),
+        ).ask_async()
+        if picked is None or picked == "__new__":
+            return {}
+        if picked == "__delete__":
+            target = await q.select(
+                t("tui.preset_delete_pick"),
+                choices=[q.Choice(title=name, value=name) for name in saved],
+                style=style.build_style(),
+            ).ask_async()
+            if target:
+                preset_store.delete_preset(target)
+            continue
+        return preset_store.preset_to_defaults(saved[picked])
+
+
+async def run_wizard(defaults: dict[str, Any] | None = None, *, offer_presets: bool = False) -> dict[str, Any] | None:
     """Run the interactive wizard and return the download parameters."""
     q = _load_questionary()
     preset: dict[str, Any] = dict(defaults or {})
     try:
         style.banner()
+        if offer_presets and not defaults:
+            preset = await _pick_preset(q)
         style.section("tui.step_sources")
         sources = await _ask_sources(q, preset)
         if sources is None:
@@ -583,6 +619,16 @@ async def run_wizard(defaults: dict[str, Any] | None = None) -> dict[str, Any] |
         style.section("tui.step_review")
         _print_summary(answers)
         confirmed = await q.confirm(t("tui.confirm"), default=True, style=style.build_style()).ask_async()
+        if confirmed and offer_presets:
+            want_save = await q.confirm(t("tui.preset_save"), default=False, style=style.build_style()).ask_async()
+            if want_save:
+                name = await q.text(
+                    t("tui.preset_name"),
+                    default="",
+                    style=style.build_style(),
+                ).ask_async()
+                if name and name.strip():
+                    preset_store.save_preset(name.strip(), answers)
     except (KeyboardInterrupt, EOFError):
         return None
     if not confirmed:

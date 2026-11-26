@@ -75,5 +75,11 @@
   "tui.blacklist_user_header": "Мои сохранённые теги",
   "tui.blacklist_builtin_header": "Встроенные теги",
   "tui.blacklist_back": "Enter — вернуться",
-  "tui.blacklist_empty_user": "  (пусто)"
+  "tui.blacklist_empty_user": "  (пусто)",
+  "tui.preset_select": "Пресеты поиска",
+  "tui.preset_new": "✨ Новый поиск",
+  "tui.preset_delete": "🗑 Удалить пресет",
+  "tui.preset_delete_pick": "Какой пресет удалить",
+  "tui.preset_save": "Сохранить этот поиск как пресет?",
+  "tui.preset_name": "Название пресета"
 }
