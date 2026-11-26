@@ -558,6 +558,9 @@ async def _execute_batch(args: argparse.Namespace, db: Database) -> tuple[dict[s
                 tags_by_provider[key] = await _fixed_tags(raw_tags)
 
     aspect_range = resolve_aspect_range(args)
+    # Sakugabooru — видео-борда; при выборе "all" для обоев/аватаров пропускаем её
+    if aspect_range is not None and ALL in [chunk.strip() for chunk in args.source.split(",")]:
+        providers = [p for p in providers if p.key != "sakugabooru"]
     rating_set = resolve_rating_set(args)
     blacklist = load_blacklist()
     if args.blacklist:

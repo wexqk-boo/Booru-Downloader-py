@@ -434,7 +434,11 @@ class AdaptivePool:
         self._in_flight = 0
         self._cond = asyncio.Condition()
         self._host_used: dict[str, int] = {}
-        self._host_cap: dict[str, int] = {}
+        self._host_cap: dict[str, int] = {
+            "static.zerochan.net": 2,
+            "s3.zerochan.net": 2,
+            "www.zerochan.net": 2,
+        }
         self._penalised: dict[str, float] = {}
 
     @staticmethod
@@ -792,7 +796,7 @@ class Downloader:
                     if resp.status == 429:
                         pause = _retry_after(resp.headers.get("Retry-After"))
                         cap = self._pool.penalise(host)
-                        self._warn(
+                        LOG.debug(
                             "%s: rate limited, backing off to %d parallel and sleeping %.1fs",
                             host or post.file_url,
                             cap,
