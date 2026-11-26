@@ -32,7 +32,7 @@ from rich.text import Text
 from . import USER_AGENT, XBOORU_HEADERS, preview
 from .config import DEFAULT_CONCURRENCY
 from .db import Database
-from .filters import AI_ART_TAGS, aspect_state, blacklist_hits
+from .filters import AI_ART_TAGS, EXPLICIT_CONTENT_TAGS, aspect_state, blacklist_hits
 from .media import SIDECAR_DIR, VIDEO_EXTENSIONS, media_kind, media_paths, media_subdir, rating_bucket
 from .meta import ext_for_file_url, filename_for, write_sidecar
 from .models import Post
@@ -633,11 +633,15 @@ class Downloader:
     def passes_filters(self, post: Post) -> bool:
         score_ok = self._min_score is None or (post.score is not None and post.score >= self._min_score)
         rating_ok = self._rating_include is None or post.rating in self._rating_include
+        # Если пользователь просил safe/suggestive (без explicit/e), режем явные 18+ теги
+        explicit_ok = True
+        if self._rating_include is not None and not (self._rating_include & {"explicit", "e"}):
+            explicit_ok = not blacklist_hits(post.tags, EXPLICIT_CONTENT_TAGS)
         blacklist_ok = not blacklist_hits(post.tags, self._blacklist)
         ai_ok = not (self._ai_filter and blacklist_hits(post.tags, AI_ART_TAGS))
         verdict = self.aspect_verdict(post)
         aspect_ok = verdict is True or (verdict is None and self._aspect_unknown == "keep")
-        return score_ok and rating_ok and blacklist_ok and ai_ok and aspect_ok
+        return score_ok and rating_ok and explicit_ok and blacklist_ok and ai_ok and aspect_ok
 
     @staticmethod
     def _sha256_of_file(path: Path) -> str:

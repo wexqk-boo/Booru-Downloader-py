@@ -982,11 +982,34 @@ async def cmd_dedupe(args: argparse.Namespace) -> int:
         print(jsonlib.dumps({"error": message}) if args.json else message, file=sys.stderr)
         return 2
 
-    report = dedupe.scan_library(
-        out_root,
-        use_phash=not args.exact_only,
-        threshold=max(0, args.threshold),
-    )
+    if args.json:
+        report = dedupe.scan_library(
+            out_root,
+            use_phash=not args.exact_only,
+            threshold=max(0, args.threshold),
+        )
+    else:
+        from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
+
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            MofNCompleteColumn(),
+            TimeElapsedColumn(),
+            transient=True,
+        ) as progress:
+            task = progress.add_task("Сканирование…", total=None)
+
+            def _on_progress(stage: str, done: int, total: int) -> None:
+                progress.update(task, description=stage, completed=done, total=max(total, 1))
+
+            report = dedupe.scan_library(
+                out_root,
+                use_phash=not args.exact_only,
+                threshold=max(0, args.threshold),
+                on_progress=_on_progress,
+            )
     dedupe.apply_dedupe(report, delete=args.delete)
 
     pruned = 0

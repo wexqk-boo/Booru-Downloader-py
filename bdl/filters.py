@@ -67,6 +67,48 @@ AI_ART_TAGS: frozenset[str] = frozenset(
     }
 )
 
+#: Теги явного NSFW/порно-контента, которые отсеиваются в режимах ``safe`` и
+#: ``suggestive``, даже если модератор борды поставил рейтинг ``q``/``sensitive``.
+EXPLICIT_CONTENT_TAGS: frozenset[str] = frozenset(
+    {
+        "explicit",
+        "nsfw",
+        "nude",
+        "completely_nude",
+        "nipples",
+        "pussy",
+        "penis",
+        "vagina",
+        "vaginal",
+        "anal",
+        "oral",
+        "sex",
+        "hetero",
+        "yuri_sex",
+        "yaoi",
+        "cum",
+        "cumshot",
+        "ejaculation",
+        "erection",
+        "fellatio",
+        "cunnilingus",
+        "masturbation",
+        "fingering",
+        "paizuri",
+        "handjob",
+        "footjob",
+        "gangbang",
+        "bukkake",
+        "ahegao",
+        "uncensored",
+        "spread_pussy",
+        "dildo",
+        "vibrator",
+        "tentacles",
+        "penetration",
+    }
+)
+
 # Sample the middle of the "portrait" range: 2:3 is 0.667, 3:4 is 0.75, and we
 # allow a little slack past square so near-1:1 crops still count as avatars.
 WALLPAPER_ASPECT: tuple[float, float] = (1.5, 1.8)

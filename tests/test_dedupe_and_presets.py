@@ -9,6 +9,9 @@ import json
 from PIL import Image
 
 from bdl import cli, dedupe
+from bdl.downloader import Downloader
+from bdl.media import SUGGESTIVE_RATINGS
+from bdl.models import Post
 from bdl.tui import presets
 
 
@@ -95,3 +98,18 @@ def test_presets_crud(tmp_path, monkeypatch):
     assert presets.delete_preset("miku_wp") is True
     assert presets.delete_preset("miku_wp") is False
     assert presets.load_presets() == {}
+
+
+def test_suggestive_blocks_explicit_tags(tmp_path):
+    dl = Downloader.__new__(Downloader)
+    dl._min_score = None
+    dl._rating_include = set(SUGGESTIVE_RATINGS)
+    dl._blacklist = frozenset()
+    dl._ai_filter = False
+    dl._aspect_range = None
+    dl._aspect_unknown = "keep"
+
+    bad = Post(id="1", source="rule34", file_url="https://x/1.jpg", rating="q", tags=("1girl", "pussy", "sex"))
+    ok = Post(id="2", source="rule34", file_url="https://x/2.jpg", rating="q", tags=("1girl", "bikini", "swimsuit"))
+    assert dl.passes_filters(bad) is False
+    assert dl.passes_filters(ok) is True

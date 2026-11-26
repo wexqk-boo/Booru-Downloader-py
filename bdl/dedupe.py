@@ -9,12 +9,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .perceptual import DUPLICATE_DISTANCE, distance, phash_of_file
+
+ProgressFn = Callable[[str, int, int], None]
 
 _IMAGE_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp", ".bmp"})
 _SKIP_DIRS = frozenset({"json", ".git", "__pycache__"})
@@ -85,11 +89,16 @@ def scan_library(
     *,
     use_phash: bool = True,
     threshold: int = DUPLICATE_DISTANCE,
+    on_progress: ProgressFn | None = None,
 ) -> DedupeReport:
     """Сканирует *root* и возвращает группы точных и визуальных дубликатов."""
+    if on_progress:
+        on_progress("Поиск файлов…", 0, 1)
     files = _iter_media_files(root)
     report = DedupeReport(root=root, scanned=len(files))
     if len(files) < 2:
+        if on_progress:
+            on_progress("Готово", 1, 1)
         return report
 
     by_size: dict[int, list[Path]] = defaultdict(list)
@@ -102,15 +111,20 @@ def scan_library(
     marked_duplicate: set[Path] = set()
 
     # 1. Точные дубликаты (одинаковый размер + sha256)
-    for size, same_size in by_size.items():
-        if len(same_size) < 2:
-            continue
+    size_candidates = [paths for paths in by_size.values() if len(paths) >= 2]
+    total_sha = sum(len(p) for p in size_candidates)
+    done_sha = 0
+    if on_progress and total_sha:
+        on_progress("Проверка SHA-256…", 0, total_sha)
+    for same_size in size_candidates:
+        size = same_size[0].stat().st_size
         by_hash: dict[str, list[Path]] = defaultdict(list)
         for path in same_size:
-            try:
+            with contextlib.suppress(OSError):
                 by_hash[_sha256(path)].append(path)
-            except OSError:
-                continue
+            done_sha += 1
+            if on_progress:
+                on_progress("Проверка SHA-256…", done_sha, total_sha)
         for group_paths in by_hash.values():
             if len(group_paths) < 2:
                 continue
@@ -124,16 +138,17 @@ def scan_library(
         return report
 
     # 2. Визуальные дубликаты (pHash для оставшихся изображений)
+    image_candidates = [p for p in files if p not in marked_duplicate and p.suffix.lower() in _IMAGE_EXTS]
     hashed: list[tuple[Path, int, str]] = []
-    for path in files:
-        if path in marked_duplicate or path.suffix.lower() not in _IMAGE_EXTS:
-            continue
+    if on_progress and image_candidates:
+        on_progress("Расчёт pHash…", 0, len(image_candidates))
+    for idx, path in enumerate(image_candidates, start=1):
         ph = phash_of_file(path)
         if ph is not None:
-            try:
+            with contextlib.suppress(OSError):
                 hashed.append((path, path.stat().st_size, ph))
-            except OSError:
-                continue
+        if on_progress:
+            on_progress("Расчёт pHash…", idx, len(image_candidates))
 
     # Сортируем от самых крупных к мелким: крупный файл становится keeper'ом
     hashed.sort(key=lambda item: (-item[1], str(item[0])))
