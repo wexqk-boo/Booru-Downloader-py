@@ -197,23 +197,29 @@ class _TransferDisplay(Progress):
         total = float(task.total or 0)
         pct = min(task.completed / total * 100, 100) if total else 0.0
         filled, empty = _gauge(pct, _BAR_CELLS)
+        speed = float(task.fields.get("speed", 0.0))
         sizes = f"{_num(task.completed)} / {_num(total)}"
-        fixed = 2 + (_BAR_CELLS + 3) + 4 + 3 + _SPEED_CELLS + 3 + cell_len(sizes) + 3
+        eta = ""
+        if speed > 0 and total > task.completed:
+            eta = f" {_fmt_duration((total - task.completed) / speed)}"
+        fixed = 2 + (_BAR_CELLS + 3) + 4 + 3 + _SPEED_CELLS + 3 + cell_len(sizes) + len(eta) + 3
         name_width = max(8, width - fixed)
+        bar_color = "green" if pct >= 100 else "cyan"
         return Text.assemble(
-            (_spinner() + " ", "cyan"),
+            ("✔ " if pct >= 100 else _spinner() + " ", bar_color),
             ("[", "grey37"),
-            (filled, "cyan"),
+            (filled, bar_color),
             (empty, "grey37"),
             ("]", "grey37"),
             " ",
-            (f"{pct:>3.0f}%", "cyan" if pct >= 100 else ""),
+            (f"{pct:>3.0f}%", bar_color if pct >= 100 else ""),
             (" │ ", "grey37"),
-            (_speed_cell(float(task.fields.get("speed", 0.0))), ""),
+            (_speed_cell(speed), ""),
             (" │ ", "grey37"),
             (sizes, ""),
+            (eta, "dim"),
             (" │ ", "grey37"),
-            (_pad(str(task.description), name_width), "cyan" if pct >= 100 else ""),
+            (_pad(str(task.description), name_width), bar_color if pct >= 100 else ""),
         )
 
     def _aggregate_line(self, task: Task, width: int) -> Text:
@@ -221,28 +227,43 @@ class _TransferDisplay(Progress):
         processed, listed = float(task.completed), float(task.total or 0)
         pct = min(processed / listed * 100, 100) if listed else 0.0
         filled, empty = _gauge(pct, gauge_width)
+        bar_color = "green" if pct >= 100 else "cyan"
+        lead = "✔ " if pct >= 100 else _spinner() + " "
         line = Text.assemble(
-            ("⠿ ", "cyan"),
+            (lead, bar_color),
             ("[", "grey37"),
-            (filled, "cyan"),
+            (filled, bar_color),
             (empty, "grey37"),
             ("]", "grey37"),
             " ",
+            (f"{pct:>3.0f}%", f"bold {bar_color}"),
+            " ",
             (_cell(f"{int(processed)} / {int(listed)}", _COUNTER_CELLS), "bold"),
             (" │ ", "grey37"),
-            (_cell(_fmt_bytes(self.total_bytes), _NUM_CELLS), "bold cyan"),
+            (_cell(_fmt_bytes(self.total_bytes), _NUM_CELLS), f"bold {bar_color}"),
             (" │ ", "grey37"),
-            (_speed_cell(self.speed), "cyan"),
+            (_speed_cell(self.speed), bar_color),
         )
         if self.planned_bytes > self.total_bytes and self.speed > 0:
             remaining = (self.planned_bytes - self.total_bytes) / self.speed
             line.append_text(Text.assemble("  ", (f"ETA {_fmt_duration(remaining)}", "dim")))
-        line.append_text(
-            Text.assemble(
-                "  ",
-                (str(task.fields.get("counts", "")), "green"),
-            )
-        )
+        dl_cnt = task.fields.get("dl")
+        if dl_cnt is not None:
+            skip_cnt = int(task.fields.get("skip", 0))
+            fail_cnt = int(task.fields.get("fail", 0))
+            dup_cnt = int(task.fields.get("dup", 0))
+            blk_cnt = int(task.fields.get("blk", 0))
+            line.append_text(Text.assemble("  ", (f"✓{dl_cnt}", "green")))
+            if skip_cnt:
+                line.append_text(Text.assemble(" ", (f"={skip_cnt}", "yellow")))
+            if dup_cnt:
+                line.append_text(Text.assemble(" ", (f"~{dup_cnt}", "cyan")))
+            if blk_cnt:
+                line.append_text(Text.assemble(" ", (f"!{blk_cnt}", "magenta")))
+            if fail_cnt:
+                line.append_text(Text.assemble(" ", (f"✗{fail_cnt}", "bold red")))
+        else:
+            line.append_text(Text.assemble("  ", (str(task.fields.get("counts", "")), "green")))
         if self.pool_limit:
             line.append_text(Text.assemble("  ", (f"⇅{self.pool_limit}", "magenta")))
         line.append_text(Text.assemble("  ", (_fmt_duration(task.elapsed), "dim")))
@@ -347,6 +368,11 @@ class TransferProgress:
             self._agg_task,  # type: ignore[arg-type]
             completed=processed,
             counts=counts,
+            dl=downloaded,
+            skip=skipped,
+            fail=failed,
+            dup=duplicates,
+            blk=blocked,
         )
 
     def add_bytes(self, n: int) -> None:
