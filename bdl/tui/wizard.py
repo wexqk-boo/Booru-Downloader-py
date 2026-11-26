@@ -17,7 +17,15 @@ from ..blacklist import (
     load_user_blacklist,
     save_user_blacklist,
 )
-from ..config import default_concurrency, default_out_dir, env_first, get_setting, set_setting
+from ..config import (
+    default_concurrency,
+    default_out_dir,
+    env_first,
+    get_setting,
+    load_credentials,
+    load_proxy,
+    set_setting,
+)
 from ..filters import AVATAR_ASPECT, WALLPAPER_ASPECT, parse_aspect_range
 from ..i18n import t
 from ..providers import ALL, PROVIDERS
@@ -108,12 +116,12 @@ def _parse_extra_tags(raw: str) -> list[str]:
     return [chunk.strip().lower() for chunk in re.split(r"[,\s]+", raw) if chunk.strip()]
 
 
-def _tag_completer() -> Any:
-    """A prompt_toolkit completer over the local dictionary and the tag DB.
+def _tag_completer(provider_key: str | None = None) -> Any:
+    """A prompt_toolkit completer tailored to *provider_key* (or the global DB).
 
-    Two entry points on purpose: prompt_toolkit drives the synchronous
-    generator when it wants completions now, and only the async one may await
-    the tag database, so the synchronous path serves the in-memory dictionary.
+    When a specific board is active, async completions query that board's own
+    tag API (with DoH and 24h on-disk cache) so suggestions match the board's
+    real tag taxonomy rather than mixing in Danbooru tags.
     """
     from prompt_toolkit.completion import Completer, Completion
 
@@ -140,17 +148,41 @@ def _tag_completer() -> Any:
                 break
         return found
 
-    class _LocalTags(Completer):
+    class _SiteAwareTags(Completer):
         def get_completions(self, document: Any, complete_event: Any):
             word = typed_word(document)
             if len(word) < 2:
                 return
-            yield from as_completions(word, local_tags(word))
+            if provider_key is None:
+                yield from as_completions(word, local_tags(word))
 
         async def get_completions_async(self, document: Any, complete_event: Any):
             word = typed_word(document)
             if len(word) < 2:
                 return
+            if provider_key is not None:
+                try:
+                    from ..tags.store import fetch_site_tags, open_tag_session
+
+                    creds = load_credentials().get(provider_key)
+                    session, resolver = open_tag_session(proxy=load_proxy(), timeout=4.0)
+                    try:
+                        site_hints = await fetch_site_tags(
+                            provider_key,
+                            session,
+                            word,
+                            creds.for_url() if creds else None,
+                        )
+                    finally:
+                        await session.close()
+                        await resolver.close()
+                    if site_hints:
+                        for completion in as_completions(word, site_hints):
+                            yield completion
+                        return
+                except (OSError, RuntimeError, ValueError):
+                    pass
+
             hints = local_tags(word)
             if len(hints) < 16:
                 try:
@@ -164,7 +196,7 @@ def _tag_completer() -> Any:
             for completion in as_completions(word, hints):
                 yield completion
 
-    return _LocalTags()
+    return _SiteAwareTags()
 
 
 async def _ask_sources(q: ModuleType, defaults: dict[str, Any]) -> list[str] | None:
@@ -172,7 +204,6 @@ async def _ask_sources(q: ModuleType, defaults: dict[str, Any]) -> list[str] | N
     preset = {key for key in (defaults.get("sources") or []) if key in PROVIDERS or key == ALL}
     if not preset:
         preset = {ALL}
-    # questionary takes pre-selection per choice, not as a list of defaults.
     choices = [
         *(q.Choice(title=PROVIDERS[key].title, value=key, checked=key in preset) for key in PROVIDERS),
         q.Choice(title=t("tui.source_all"), value=ALL, checked=ALL in preset),
@@ -186,25 +217,69 @@ async def _ask_sources(q: ModuleType, defaults: dict[str, Any]) -> list[str] | N
     ).ask_async()
 
 
-async def _ask_tags(q: ModuleType, defaults: dict[str, Any]) -> str | None:
-    """Free-form search tags; an empty string is allowed."""
+async def _ask_tags(
+    q: ModuleType,
+    defaults: dict[str, Any],
+    sources: list[str] | None = None,
+) -> tuple[str, dict[str, str]] | None:
+    """Ask search tags, using live per-site autocomplete when specific boards are picked."""
     from prompt_toolkit.shortcuts import CompleteStyle
 
+    specific = [key for key in (sources or []) if key in PROVIDERS]
+    use_per_site_prompt = bool(sources) and ALL not in (sources or []) and len(specific) > 1
+
+    if use_per_site_prompt:
+        mode = await q.select(
+            t("tui.tags_mode"),
+            choices=[
+                q.Choice(title=t("tui.tags_mode_per_site"), value="per_site"),
+                q.Choice(title=t("tui.tags_mode_shared"), value="shared"),
+            ],
+            default="per_site",
+            style=style.build_style(),
+        ).ask_async()
+        if mode is None:
+            return None
+        if mode == "per_site":
+            per_site: dict[str, str] = {}
+            preset_map = defaults.get("source_tags") or {}
+            for key in specific:
+                title = PROVIDERS[key].title
+                answer = await q.text(
+                    t("tui.tags_for_source", source=title),
+                    default=str(preset_map.get(key) or defaults.get("tags") or ""),
+                    instruction=t("tui.tags_hint_site", source=PROVIDERS[key].short or key),
+                    style=style.build_style(),
+                    completer=_tag_completer(provider_key=key),
+                    complete_style=CompleteStyle.MULTI_COLUMN,
+                ).ask_async()
+                if answer is None:
+                    return None
+                per_site[key] = answer.strip()
+            summary = " | ".join(f"{PROVIDERS[k].label}: {v or '-'}" for k, v in per_site.items())
+            return summary, per_site
+
+    single_site = specific[0] if (sources and ALL not in sources and len(specific) == 1) else None
+    instruction = (
+        t("tui.tags_hint_site", source=PROVIDERS[single_site].short or single_site)
+        if single_site
+        else t("tui.tags_hint")
+    )
     answer = await q.text(
         t("tui.tags"),
         default=str(defaults.get("tags") or ""),
-        instruction=t("tui.tags_hint"),
+        instruction=instruction,
         style=style.build_style(),
-        completer=_tag_completer(),
+        completer=_tag_completer(provider_key=single_site),
         complete_style=CompleteStyle.MULTI_COLUMN,
     ).ask_async()
-    if answer:
-        answer = _fix_typos(answer)
-    return answer
+    if answer is None:
+        return None
+    return answer.strip(), ({single_site: answer.strip()} if single_site else {})
 
 
 def _fix_typos(tags: str) -> str:
-    """Correct obvious typos before the query goes out, and say so."""
+    """Correct obvious typos when explicitly invoked."""
     from ..tags.suggest import correct_typos
 
     fixed, changes = correct_typos(tags)
@@ -260,11 +335,7 @@ async def _ask_rating(q: ModuleType, defaults: dict[str, Any]) -> str | None:
 
 
 async def _ask_out(q: ModuleType, defaults: dict[str, Any]) -> Path | None:
-    """Output root, asked once and then remembered in the config.
-
-    ``BDL_OUT`` wins outright and is never written back; a saved answer skips
-    the question. ``bdl config set out`` (or deleting the key) brings it back.
-    """
+    """Output root, asked once and then remembered in the config."""
     from_env = env_first("BDL_OUT", "BOORU_DL_OUT")
     if from_env:
         return Path(from_env).expanduser()
@@ -325,7 +396,6 @@ async def _ask_aspect(q: ModuleType, defaults: dict[str, Any]) -> tuple[float, f
 
 
 def _blacklist_summary(saved: set[str]) -> str:
-    """A one-line count for the menu heading, listing a few tags by name."""
     if not saved:
         return t("tui.blacklist_none")
     shown = ", ".join(sorted(saved)[:6])
@@ -335,7 +405,6 @@ def _blacklist_summary(saved: set[str]) -> str:
 
 
 def _print_blacklist_sections(user: set[str], builtin: set[str]) -> None:
-    """Show the two lists separately: they are edited by different means."""
     from rich.console import Console
 
     console = Console()
@@ -351,14 +420,6 @@ def _print_blacklist_sections(user: set[str], builtin: set[str]) -> None:
 
 
 async def _ask_blacklist(q: ModuleType, defaults: dict[str, Any]) -> set[str] | None:
-    """The exclusion step: choose, extend or trim the saved blacklist.
-
-    Four actions, looping until the user settles on a list. The saved list is
-    the default choice every time, so pressing Enter through the wizard keeps
-    whatever was configured before instead of silently clearing it — the step
-    used to write the file on every pass, which made an unrelated re-run wipe
-    the exclusions.
-    """
     saved = load_user_blacklist()
     while True:
         choice = await q.select(
@@ -376,7 +437,6 @@ async def _ask_blacklist(q: ModuleType, defaults: dict[str, Any]) -> set[str] | 
             return None
 
         if choice == "use":
-            # Everything to exclude: the saved tags plus the built-in ones.
             return set(saved) | set(BUILTIN_TAGS)
 
         if choice == "view":
@@ -408,7 +468,6 @@ async def _ask_blacklist(q: ModuleType, defaults: dict[str, Any]) -> set[str] | 
                 saved |= expanded
                 save_user_blacklist(saved)
             else:
-                # A one-run exclusion: returned to the downloader, not stored.
                 return set(saved) | set(BUILTIN_TAGS) | expanded
             continue
 
@@ -442,18 +501,15 @@ def _describe_geometry(aspect: tuple[float, float] | None) -> str:
 
 
 def _describe_rating(rating: str | None) -> str:
-    """Short label for the summary; ``None`` means every rating is allowed."""
     return t(f"tui.cat_{rating or 'all'}")
 
 
 def _describe_sources(sources: list[str]) -> str:
-    """Provider titles instead of the raw keys."""
     names = [PROVIDERS[key].title if key in PROVIDERS else t("tui.source_all") for key in sources]
     return ", ".join(names)
 
 
 def _print_summary(answers: dict[str, Any]) -> None:
-    """Echo the collected answers once, before the confirmation prompt."""
     rows = (
         (t("tui.summary_sources"), _describe_sources(answers["sources"])),
         (t("tui.summary_tags"), answers["tags"] or t("tui.no_tags")),
@@ -476,12 +532,7 @@ def _print_summary(answers: dict[str, Any]) -> None:
 
 
 async def run_wizard(defaults: dict[str, Any] | None = None) -> dict[str, Any] | None:
-    """Run the interactive wizard and return the download parameters.
-
-    Five screens: boards, query, size and shape, exclusions, confirmation.
-    Returns ``None`` when the user cancels (Ctrl+C, Esc or an empty answer to
-    a prompt). Raises :class:`RuntimeError` when ``questionary`` is missing.
-    """
+    """Run the interactive wizard and return the download parameters."""
     q = _load_questionary()
     preset: dict[str, Any] = dict(defaults or {})
     try:
@@ -492,9 +543,10 @@ async def run_wizard(defaults: dict[str, Any] | None = None) -> dict[str, Any] |
             return None
 
         style.section("tui.step_search")
-        tags = await _ask_tags(q, preset)
-        if tags is None:
+        tag_result = await _ask_tags(q, preset, sources)
+        if tag_result is None:
             return None
+        tags, source_tags = tag_result
         limit = await _ask_limit(q, preset)
         if limit is None:
             return None
@@ -511,7 +563,6 @@ async def run_wizard(defaults: dict[str, Any] | None = None) -> dict[str, Any] |
         if blacklist is None:
             return None
 
-        # Only on the very first run: once saved the folder is never asked again.
         out = await _ask_out(q, preset)
         if out is None:
             return None
@@ -519,6 +570,7 @@ async def run_wizard(defaults: dict[str, Any] | None = None) -> dict[str, Any] |
         answers = {
             "sources": list(sources),
             "tags": tags.strip(),
+            "source_tags": source_tags,
             "limit": limit,
             "order": order,
             "out": out,
@@ -532,7 +584,6 @@ async def run_wizard(defaults: dict[str, Any] | None = None) -> dict[str, Any] |
         _print_summary(answers)
         confirmed = await q.confirm(t("tui.confirm"), default=True, style=style.build_style()).ask_async()
     except (KeyboardInterrupt, EOFError):
-        # Ctrl+C or stdin closed (e.g. piped input) — treat both as "cancel".
         return None
     if not confirmed:
         return None

@@ -263,7 +263,10 @@ def test_gelbooru_order_meta_tag_is_no_longer_sent() -> None:
     for key in ("xbooru", "safebooru", "gelbooru"):
         url = PROVIDERS[key].build_url("cat", 1, 50, {}, "top")
         assert "order" not in url.split("tags=")[1].split("&")[0]
-        assert "sort=score" in url
+        if key == "xbooru":
+            assert "sort%3Ascore" in url
+        else:
+            assert "sort=score" in url
 
 
 def _stub_session(body: str, status: int = 200):

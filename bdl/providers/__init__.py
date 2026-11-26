@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from urllib.parse import quote_plus
 
+from .. import REPO_SLUG, __version__
 from ..models import Post
 from .base import Provider, ProviderError, _absolute, _to_int
 from .client import ProviderClient, ProviderResult
@@ -23,7 +24,10 @@ CREDENTIAL_PREFIXES: dict[str, str] = {
 
 #: Zerochan asks that a client identify itself with a project name and, for
 #: rate-limit purposes, an account. See https://www.zerochan.net/api.
-ZEROCHAN_USER_AGENT = "bdl/2.2.2 (+https://github.com/wexqk-boo/Booru-Downloader-py)"
+ZEROCHAN_USER_AGENT = f"bdl/{__version__} (+https://{REPO_SLUG})"
+
+#: e621/e926 require a descriptive User-Agent with project and maintainer info.
+E621_USER_AGENT = f"bdl/{__version__} (by wex1k; https://{REPO_SLUG})"
 
 # base sources (gelbooru family + moebooru)
 BOT_PROVIDERS: dict[str, Provider] = {
@@ -90,12 +94,10 @@ TBIB = Provider(
 
 
 class E621Provider(Provider):
-    """e621.net — the API returns ``{"posts": [...]}`` with nested fields.
+    """e621.net / e926.net — returns ``{"posts": [...]}`` with nested fields.
 
-    Anonymous requests only ever get the newest page (pagination does not work),
-    so ``page`` is ignored and the per-request limit can go up to 320. e621
-    ratings are letters — ``s``/``q``/``e`` (safe/questionable/explicit) — keep
-    that in mind with ``--rating-include``.
+    Supports 1-based pagination and optional ``login``/``api_key`` credentials.
+    e621 ratings are single letters: ``s``/``q``/``e`` (safe/questionable/explicit).
     """
 
     def __init__(
@@ -114,14 +116,22 @@ class E621Provider(Provider):
             base_url=base_url,
             endpoint=endpoint,
             kind="gelbooru",
-            auth_style="none",
+            auth_style="login",
+            headers=(("User-Agent", E621_USER_AGENT), ("Accept", "application/json")),
         )
 
     def build_url(self, tags: str, page: int, limit: int, creds: dict[str, str], order: str = "") -> str:
         query_tags = tags
         if order == "top":
-            query_tags = f"{tags} order:score" if tags else "order:score"
-        return f"{self.endpoint}?tags={quote_plus(query_tags)}&limit={limit}"
+            tokens = tags.split()
+            if not any(tok.lower().startswith("order:") for tok in tokens):
+                query_tags = f"{tags} order:score" if tags else "order:score"
+        url = f"{self.endpoint}?tags={quote_plus(query_tags)}&limit={min(max(limit, 1), 320)}&page={max(page, 1)}"
+        api_key = creds.get("api_key", "").strip()
+        login = creds.get("login", "").strip()
+        if api_key and login:
+            url += f"&login={quote_plus(login)}&api_key={quote_plus(api_key)}"
+        return url
 
     def raw_items(self, payload: object) -> list[object]:
         if isinstance(payload, dict):
@@ -196,7 +206,7 @@ PROVIDERS["danbooru"] = Provider(
     base_url="https://danbooru.donmai.us",
     endpoint="https://danbooru.donmai.us/posts.json",
     kind="danbooru",
-    # Anonymous search works; a login only raises the per-page limit.
+    # Anonymous search works; a login lifts the 2-tag limit and raises rate limits.
     auth_style="login",
 )
 PROVIDERS["tbib"] = TBIB
@@ -287,6 +297,7 @@ class CliProviderClient(ProviderClient):
 __all__ = [
     "ALL",
     "CREDENTIAL_PREFIXES",
+    "E621_USER_AGENT",
     "PROVIDERS",
     "TBIB",
     "ZEROCHAN_USER_AGENT",

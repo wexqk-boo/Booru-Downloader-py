@@ -43,6 +43,21 @@ _RATING_ALIASES: dict[str, frozenset[str]] = {
 }
 
 
+async def _curl_cffi_get(url: str, headers: dict[str, str], proxy: str | None) -> tuple[int, str, dict[str, str]] | None:
+    """Optional Cloudflare-friendly GET via ``curl_cffi`` when installed.
+
+    Returns ``(status, text, headers)`` or ``None`` if ``curl_cffi`` is absent.
+    """
+    try:
+        from curl_cffi.requests import AsyncSession
+    except ImportError:
+        return None
+    proxies = {"http": proxy, "https": proxy} if proxy else None
+    async with AsyncSession(impersonate="chrome", timeout=25) as session:
+        resp = await session.get(url, headers=headers, proxies=proxies, allow_redirects=False)
+        return int(resp.status_code), str(resp.text), dict(resp.headers)
+
+
 @dataclass(frozen=True, slots=True)
 class ProviderResult:
     provider: str
@@ -58,7 +73,7 @@ class ProviderClient:
         self._session: aiohttp.ClientSession | None = None
         self._semaphore = asyncio.Semaphore(max_concurrency)
         self._resolver = DoHResolver(proxy=getattr(settings, "proxy", None))
-        self._cache: dict[tuple[str, str, int, int], tuple[float, ProviderResult]] = {}
+        self._cache: dict[tuple[str, str, int, int, str], tuple[float, ProviderResult]] = {}
 
     # -- lifecycle ---------------------------------------------------------
     async def open(self) -> None:
@@ -67,7 +82,7 @@ class ProviderClient:
         # Hard timeouts everywhere so no socket can hang forever.
         timeout = aiohttp.ClientTimeout(total=25, connect=5, sock_read=20)
         connector = aiohttp.TCPConnector(
-            limit=16, ttl_dns_cache=300, enable_cleanup_closed=True, resolver=self._resolver
+            limit=24, ttl_dns_cache=300, enable_cleanup_closed=True, resolver=self._resolver
         )
         self._session = aiohttp.ClientSession(
             timeout=timeout,
@@ -78,12 +93,7 @@ class ProviderClient:
 
     @staticmethod
     def _headers_for(provider: Provider) -> dict[str, str]:
-        """Per-board request headers.
-
-        Xbooru's DAPI needs no key, but it sits behind Cloudflare, which is
-        quicker to challenge a client that announces itself as a script than
-        one that arrives with a browser's full header set.
-        """
+        """Per-board request headers."""
         if provider.key == "xbooru":
             return dict(XBOORU_HEADERS)
         return provider.request_headers()
@@ -141,12 +151,7 @@ class ProviderClient:
         limit: int,
         order: str = "",
     ) -> ProviderResult:
-        """One board query, including the weekly-top fallback.
-
-        Shared by both client classes on purpose: the fallback was once written
-        directly into ``search`` and silently lost, because ``CliProviderClient``
-        overrides that method and never called it.
-        """
+        """One board query, including the weekly-top fallback."""
         cache_key = (provider_key, tags, page, limit, order)
         cached = self._cache_get(cache_key)
         if cached is not None:
@@ -154,8 +159,6 @@ class ProviderClient:
             return cached
 
         creds = self._settings.credentials_for(provider_key)
-        # The plan decides both what the request says and whether the board is
-        # the one doing the ranking; the two must not drift apart.
         plan = provider.query_plan(tags, order)
         if plan.dropped_tags:
             LOG.warning(
@@ -164,16 +167,10 @@ class ProviderClient:
                 plan.dropped_tags,
                 MOEBOORU_MAX_TAGS,
             )
-        # When the ranking happens locally, only the first page is worth asking
-        # for: score order is not a property the board can page through, so a
-        # second page would only add posts that outrank the first one's.
         if plan.single_page:
             page = 1
 
         url = provider.build_url(tags, page, limit, creds, order)
-        # A bare "top" on a Moebooru board is best answered by its own weekly
-        # listing: it is a real endpoint, but it takes no tags and ignores
-        # paging, so only an untagged first page can use it.
         use_popular = (
             page == 1
             and order == "top"
@@ -189,20 +186,12 @@ class ProviderClient:
         if plan.rating_filter:
             posts = tuple(post for post in posts if _rating_allowed(post.rating, plan.rating_filter))
         if not posts and order == "top" and page == 1:
-            # Two ways a week's ranking comes back empty, and each has an answer
-            # the other already holds: the board's own listing cannot be reached
-            # or is empty early in the week, or the tags are ones this board
-            # does not serve at all (``1girl`` lives on danbooru, not on a
-            # Moebooru board). Either way, showing nothing for "best of the
-            # week" is the ``found=0`` this replaces.
-            posts = await self._top_fallback(provider, plan, creds, from_popular=use_popular)
+            posts = await self._top_fallback(provider, plan, creds, from_popular=use_popular, limit=limit)
         if plan.client_sort == "score":
             posts = tuple(sorted(posts, key=_score_key))
         result = ProviderResult(
             provider=provider_key,
             posts=posts,
-            # A locally sorted page is the whole answer, so it counts as the
-            # end of the listing however full it looks.
             exhausted=plan.single_page or len(raw_items) < limit,
         )
         self._cache_put(cache_key, result)
@@ -215,20 +204,14 @@ class ProviderClient:
         creds: dict[str, str],
         *,
         from_popular: bool,
+        limit: int = 50,
     ) -> tuple[Post, ...]:
-        """The other way to answer a ``top`` request that came back empty.
-
-        A ``top`` query has two possible sources: the board's own weekly listing
-        and a score-ordered search. Whichever one just produced nothing, the
-        other is tried, so a tagless request whose listing is empty still gets
-        ranked posts, and a tag the board does not index still gets the week's
-        best work instead of an empty page.
-        """
+        """The other way to answer a ``top`` request that came back empty."""
         if from_popular:
             LOG.info("%s: the weekly listing is empty; falling back to a score search", provider.key)
             try:
                 payload = await self._fetch_json(
-                    provider.build_url(plan.tags, 1, 0, creds, "top"), provider
+                    provider.build_url(plan.tags, 1, max(limit, 1), creds, "top"), provider
                 )
             except ProviderError:
                 return ()
@@ -250,14 +233,11 @@ class ProviderClient:
         return posts
 
     async def _fetch_json(self, url: str, provider: Provider) -> object:
-        # Reopen on our own: a network failure or suspend may have closed the session.
         await self.open()
 
         last_error: Exception | None = None
         for attempt in range(MAX_ATTEMPTS):
             try:
-                # The semaphore covers the request only. Sleeping inside it
-                # would let one source's 429 hold up every other source.
                 async with self._semaphore:
                     text = await self._read(url, provider)
             except _ThrottledError as exc:
@@ -282,9 +262,6 @@ class ProviderClient:
             if payload is not None:
                 return payload
             if stripped.startswith("<"):
-                # A board refusing the request in its own words (an XML error
-                # document) is handed to ``raw_items``, which reports the
-                # reason the board gave instead of blaming an anti-bot page.
                 return stripped
             snippet = stripped[:120].replace("\n", " ")
             raise ProviderError(
@@ -294,14 +271,7 @@ class ProviderClient:
         raise ProviderError(f"{provider.title}: source unavailable ({last_error})")
 
     async def _read(self, url: str, provider: Provider) -> str:
-        """GET one URL, following redirects by hand and keeping the query.
-
-        Boards redirect a tag to its canonical spelling and drop the query on
-        the way: Zerochan answers ``/1girl?json`` with ``301 /Solo``, so letting
-        the HTTP layer follow it lands on an HTML page with the ``?json`` (and
-        the paging) gone. The original query is carried over to the target
-        instead, so the caller still gets the format it asked for.
-        """
+        """GET one URL, following redirects by hand and keeping the query."""
         assert self._session is not None
         headers = self._headers_for(provider)
         target = url
@@ -314,6 +284,15 @@ class ProviderClient:
                     target = _redirect_target(target, location)
                     LOG.debug("%s: redirect to %s", provider.key, target)
                     continue
+                if response.status == 403 and provider.key == "xbooru":
+                    cffi = await _curl_cffi_get(target, headers, self._settings.proxy or None)
+                    if cffi is not None:
+                        c_status, c_text, c_headers = cffi
+                        if c_status in REDIRECT_STATUSES and c_headers.get("location"):
+                            target = _redirect_target(target, c_headers["location"])
+                            continue
+                        if c_status < 400 or c_status in provider.extra_ok_statuses:
+                            return c_text
                 return await _response_text(response, provider)
         raise ProviderError(f"{provider.title}: too many redirects (last: {target})")
 
@@ -345,14 +324,7 @@ async def _response_text(response: aiohttp.ClientResponse, provider: Provider) -
 
 
 def _redirect_target(current: str, location: str) -> str:
-    """Where a redirect points, with the original query carried over.
-
-    A board that redirects a tag to its canonical spelling tends to hand back a
-    bare path, losing the caller's ``?json`` and paging. Anything the target
-    already sets explicitly wins; everything else is inherited from the URL
-    that was asked for, so a redirect cannot silently downgrade the response
-    from JSON to a full HTML page.
-    """
+    """Where a redirect points, with the original query carried over."""
     target = urljoin(current, location)
     current_parts = urlsplit(current)
     target_parts = urlsplit(target)
@@ -362,7 +334,6 @@ def _redirect_target(current: str, location: str) -> str:
     if not target_parts.query:
         return urlunsplit(target_parts._replace(query=current_parts.query))
 
-    # Both carry a query: the target's own parameters win, the rest is kept.
     kept = _query_pairs(current_parts.query)
     kept.update(_query_pairs(target_parts.query))
     merged = urlencode(list(kept.items()))
@@ -375,13 +346,7 @@ def _query_pairs(query: str) -> dict[str, str]:
 
 
 def _loads_lenient(text: str) -> Any | None:
-    """Parse a board's JSON, tolerating a little junk in front of it.
-
-    Zerochan answers with a stray opening brace before the real object (and
-    trailing HTML after it), so a plain ``json.loads`` never succeeds on a
-    valid listing. The first few characters are skipped one at a time and the
-    value is decoded from whatever position works.
-    """
+    """Parse a board's JSON, tolerating a little junk in front of it."""
     try:
         return json.loads(text)
     except json.JSONDecodeError:
@@ -404,13 +369,7 @@ def _score_key(post: Post) -> tuple[int, str]:
 
 
 def _rating_allowed(rating: str | None, wanted: frozenset[str]) -> bool:
-    """Whether a post matches a ``rating:`` filter the query could not carry.
-
-    Boards spell the same rating differently — Moebooru uses ``s``/``q``/``e``
-    where gelbooru uses ``safe``/``questionable``/``explicit`` — so the filter is
-    resolved through the shared rating buckets rather than compared letter by
-    letter, which would drop every post on a board that spells it the other way.
-    """
+    """Whether a post matches a ``rating:`` filter the query could not carry."""
     if rating is None:
         return False
     lowered = rating.strip().lower()
@@ -425,18 +384,9 @@ def _rating_allowed(rating: str | None, wanted: frozenset[str]) -> bool:
 
 
 def _status_message(provider: Provider, status: int) -> str:
-    """Explain a 4xx without pretending every board wants a key.
-
-    Xbooru, safebooru, tbib, zerochan and friends take no credentials
-    at all, so answering their 404 with "Check the API keys" sends the user
-    hunting for a setting that does not exist. Only a board that genuinely
-    authenticates gets the key advice — and a board that does not is never even
-    told about keys.
-    """
+    """Explain a 4xx without pretending every board wants a key."""
     needs_key = provider.key_required or provider.auth_style in ("user_id", "login")
     if status == 404:
-        # rule34 answers a bad or missing key with a 404 rather than a 401,
-        # which is the one board where the key hint is worth giving.
         if needs_key:
             return (
                 f"{provider.title}: HTTP 404. The board has no such page — check the tags, "
@@ -455,14 +405,14 @@ def _status_message(provider: Provider, status: int) -> str:
 
 
 def _denied_message(provider: Provider, status: int) -> str:
-    """Explain a 401/403 honestly, instead of blaming a missing API key.
-
-    A handful of boards need no key at all (xbooru, safebooru, tbib, e621), so
-    telling the user to add one sends them looking for a setting that does not
-    exist. What these boards do have is a bot filter.
-    """
+    """Explain a 401/403 honestly, instead of blaming a missing API key."""
     if provider.key_required or provider.auth_style in ("user_id", "login"):
         return f"{provider.title}: authorization required (HTTP {status}). Add {provider.key.upper()}_API_KEY to .env."
+    if provider.key == "xbooru":
+        return (
+            f"{provider.title}: request rejected (HTTP {status}) by Cloudflare's bot filter. "
+            "Install optional `curl-cffi` or set PROXY_URL in .env."
+        )
     return (
         f"{provider.title}: request rejected (HTTP {status}) by the board's bot filter. "
         "Try again later or set PROXY_URL in .env."

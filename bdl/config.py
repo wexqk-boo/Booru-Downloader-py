@@ -6,12 +6,17 @@ Self-contained: the .env parser and provider credentials live here.
 from __future__ import annotations
 
 import json
+import logging
 import os
+import socket
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .providers import CREDENTIAL_PREFIXES, PROVIDERS
+
+LOG = logging.getLogger(__name__)
 
 DEFAULT_ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 
@@ -28,6 +33,9 @@ TURBO_CONCURRENCY = 20
 
 #: Hard cap, so a typo in config.json or a flag cannot open 10 000 sockets.
 MAX_CONCURRENCY = 64
+
+#: Loopback hostnames checked for reachability before handing PROXY_URL to aiohttp.
+_LOCAL_PROXY_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,27 +104,6 @@ def credential_prefix(key: str) -> str:
     return CREDENTIAL_PREFIXES.get(key, key.upper())
 
 
-def load_credentials(env_file: str | Path | None = None) -> dict[str, ProviderCredentials]:
-    """Read .env (or the real environment) and collect credentials per provider."""
-    path = Path(env_file).expanduser() if env_file else DEFAULT_ENV_FILE
-    dotenv = load_dotenv(path)
-    credentials: dict[str, ProviderCredentials] = {}
-    for key in PROVIDERS:
-        prefix = credential_prefix(key)
-        credentials[key] = ProviderCredentials(
-            api_key=_env_or_dotenv(f"{prefix}_API_KEY", dotenv),
-            user_id=_env_or_dotenv(f"{prefix}_USER_ID", dotenv),
-            login=_env_or_dotenv(f"{prefix}_LOGIN", dotenv),
-        )
-    return credentials
-
-
-def load_proxy(env_file: str | Path | None = None) -> str:
-    path = Path(env_file).expanduser() if env_file else DEFAULT_ENV_FILE
-    dotenv = load_dotenv(path)
-    return _env_or_dotenv("PROXY_URL", dotenv) or _env_or_dotenv("HTTPS_PROXY", dotenv)
-
-
 def xdg_config_home() -> Path:
     return Path(os.getenv("XDG_CONFIG_HOME", Path.home() / ".config"))
 
@@ -131,6 +118,87 @@ def xdg_cache_home() -> Path:
 
 def xdg_state_home() -> Path:
     return Path(os.getenv("XDG_STATE_HOME", Path.home() / ".local" / "state"))
+
+
+def resolve_env_file(env_file: str | Path | None = None) -> Path:
+    """Locate the active ``.env`` file.
+
+    Explicit ``--env-file`` always wins. Otherwise checks:
+    1. ``~/.config/bdl/.env`` (works cleanly under ``pipx`` installs);
+    2. ``./.env`` in the current working directory;
+    3. the package-adjacent ``DEFAULT_ENV_FILE``.
+    """
+    if env_file:
+        return Path(env_file).expanduser()
+    candidates = (
+        xdg_config_home() / APP_DIR / ".env",
+        Path.cwd() / ".env",
+        DEFAULT_ENV_FILE,
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return DEFAULT_ENV_FILE
+
+
+def _load_merged_dotenv(env_file: str | Path | None = None) -> dict[str, str]:
+    """Merge project .env with ~/.config/bdl/.env (config wins), or read explicit --env-file."""
+    if env_file:
+        return load_dotenv(Path(env_file).expanduser())
+    merged: dict[str, str] = {}
+    for candidate in (DEFAULT_ENV_FILE, Path.cwd() / ".env", xdg_config_home() / APP_DIR / ".env"):
+        merged.update(load_dotenv(candidate))
+    return merged
+
+
+def load_credentials(env_file: str | Path | None = None) -> dict[str, ProviderCredentials]:
+    """Read .env (or the real environment) and collect credentials per provider."""
+    dotenv = _load_merged_dotenv(env_file)
+    credentials: dict[str, ProviderCredentials] = {}
+    for key in PROVIDERS:
+        prefix = credential_prefix(key)
+        credentials[key] = ProviderCredentials(
+            api_key=_env_or_dotenv(f"{prefix}_API_KEY", dotenv),
+            user_id=_env_or_dotenv(f"{prefix}_USER_ID", dotenv),
+            login=_env_or_dotenv(f"{prefix}_LOGIN", dotenv),
+        )
+    return credentials
+
+
+def is_local_proxy_reachable(proxy: str, timeout: float = 0.4) -> bool:
+    """Return False when *proxy* points to a closed loopback port.
+
+    Switching from a local proxy client (e.g. Happ/Hiddify on 127.0.0.1:10808)
+    to a system VPN (like HideMy) leaves ``PROXY_URL`` pointing at a dead local
+    port, which would otherwise fail every single request immediately.
+    """
+    try:
+        parts = urlsplit(proxy)
+    except ValueError:
+        return True
+    host = (parts.hostname or "").lower()
+    if host not in _LOCAL_PROXY_HOSTS:
+        return True
+    port = parts.port
+    if port is None:
+        return True
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def load_proxy(env_file: str | Path | None = None, *, check_local: bool = True) -> str:
+    dotenv = _load_merged_dotenv(env_file)
+    proxy = _env_or_dotenv("PROXY_URL", dotenv) or _env_or_dotenv("HTTPS_PROXY", dotenv)
+    if proxy and check_local and not is_local_proxy_reachable(proxy):
+        LOG.warning(
+            "PROXY_URL (%s) is unreachable (local proxy client is off); connecting directly",
+            proxy,
+        )
+        return ""
+    return proxy
 
 
 def default_db_path() -> Path:

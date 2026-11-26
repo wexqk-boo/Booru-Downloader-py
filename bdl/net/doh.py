@@ -22,19 +22,18 @@ LOG = logging.getLogger(__name__)
 
 DOH_URL = "https://cloudflare-dns.com/dns-query"
 CACHE_TTL = 300.0
-#: A resolver that answers is worth 8 s of patience; one that is blackholed is
-#: not, because the answer is the same and every host waits for it.
-QUERY_TIMEOUT = 5.0
+#: A resolver that answers is worth a few seconds of patience; one that is
+#: blackholed (e.g. under a VPN that blocks Cloudflare DoH) is not.
+QUERY_TIMEOUT = 4.0
 #: After this many failures in a row the resolver stops asking for a while.
 #: A filtered network drops DoH packets rather than refusing them, so without
-#: this every hostname in a 12-source run pays the full timeout, one after
-#: another, and the run looks like "the timeouts fire too early".
+#: this every hostname in a 12-source run pays the full timeout.
 FAILURE_THRESHOLD = 3
 COOLDOWN = 120.0
 
 
 class DoHResolver(AbstractResolver):
-    """Cloudflare DoH resolver with a cache and a fallback to system DNS."""
+    """Cloudflare DoH resolver with per-host locks, caching and system DNS fallback."""
 
     def __init__(self, doh_url: str = DOH_URL, proxy: str | None = None) -> None:
         self._doh_url = doh_url
@@ -43,12 +42,21 @@ class DoHResolver(AbstractResolver):
         #: for it directly just burns the timeout before every single resolve.
         self._proxy = proxy or None
         self._cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
-        self._lock = asyncio.Lock()
+        #: Per-host locks so resolving 12 different boards runs concurrently
+        #: while duplicate lookups for the same CDN host still deduplicate.
+        self._host_locks: dict[str, asyncio.Lock] = {}
         self._session: aiohttp.ClientSession | None = None
         #: Consecutive DoH failures and the time we may ask again. Guarded by
         #: the event loop only: every reader runs on the same loop.
         self._failures = 0
         self._retry_at = 0.0
+
+    def _lock_for(self, host: str) -> asyncio.Lock:
+        lock = self._host_locks.get(host)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._host_locks[host] = lock
+        return lock
 
     def _in_cooldown(self) -> bool:
         return self._failures >= FAILURE_THRESHOLD and time.monotonic() < self._retry_at
@@ -81,7 +89,7 @@ class DoHResolver(AbstractResolver):
         if cached and cached[0] > time.monotonic():
             return self._adapt(cached[1], host, port, family)
 
-        async with self._lock:
+        async with self._lock_for(host):
             cached = self._cache.get(host)
             if cached and cached[0] > time.monotonic():
                 return self._adapt(cached[1], host, port, family)
@@ -139,6 +147,7 @@ class DoHResolver(AbstractResolver):
 
     async def close(self) -> None:
         self._cache.clear()
+        self._host_locks.clear()
         self._failures = 0
         self._retry_at = 0.0
         if self._session is not None and not self._session.closed:

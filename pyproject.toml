@@ -53,6 +53,7 @@ bdl = ["i18n/*.json"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q --strict-markers"
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff]
 line-length = 120

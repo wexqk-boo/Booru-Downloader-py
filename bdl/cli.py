@@ -9,10 +9,9 @@ import json as jsonlib
 import logging
 import os
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
-
-import aiohttp
 
 from . import __version__
 from .blacklist import (
@@ -37,17 +36,21 @@ from .config import (
     xdg_state_home,
 )
 from .db import Database
-from .downloader import BatchStats, Downloader
+from .downloader import ADAPTIVE_INTERVAL, BatchStats, Downloader, TransferProgress
 from .filters import AVATAR_ASPECT, WALLPAPER_ASPECT, parse_aspect_range
 from .media import NSFW_RATINGS, SAFE_RATINGS, SUGGESTIVE_RATINGS
 from .models import Post
 from .notifier import notify
-from .providers import ALL, PROVIDERS, CliProviderClient, ProviderError, resolve_sources
+from .providers import ALL, PROVIDERS, CliProviderClient, Provider, ProviderError, resolve_sources
 from .stdio import restore_blocking
 from .tags.resolver import Resolution
 
 LOG = logging.getLogger("bdl")
 SOURCE_CHOICES = [*sorted(PROVIDERS), ALL]
+
+#: How many boards download concurrently when several sources are selected.
+#: Running 3 boards at once saturates a 100 Mbit/s line even when single hosts cap at ~1-3 MiB/s.
+DEFAULT_PARALLEL_SOURCES = 3
 
 CATEGORY_RATINGS = {
     "safe": SAFE_RATINGS,
@@ -88,7 +91,7 @@ def _common_parser() -> argparse.ArgumentParser:
         "--env-file",
         type=Path,
         default=None,
-        help=".env file with API keys (default: next to the package)",
+        help=".env file with API keys (default: ~/.config/bdl/.env, ./.env, or package dir)",
     )
     parser.add_argument(
         "--log-file",
@@ -111,9 +114,15 @@ def _add_batch_args(parser: argparse.ArgumentParser) -> None:
         help=f"parallel downloads (default: config, else {DEFAULT_CONCURRENCY})",
     )
     parser.add_argument(
+        "--parallel-sources",
+        type=int,
+        default=DEFAULT_PARALLEL_SOURCES,
+        help="how many boards to download in parallel (default: 3)",
+    )
+    parser.add_argument(
         "--turbo",
         action="store_true",
-        help=f"shortcut for --concurrency {TURBO_CONCURRENCY} (fast 1-5 Gbit/s lines)",
+        help=f"shortcut for --concurrency {TURBO_CONCURRENCY} (fast lines)",
     )
     parser.add_argument(
         "--no-adaptive",
@@ -183,8 +192,6 @@ def _add_batch_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="explicit ratings only (explicit, e)",
     )
-    # Sits in the same group as the presets: hand-picking a rating set and
-    # asking for a preset at the same time has no defined winner.
     category.add_argument(
         "--rating-include",
         default=None,
@@ -198,9 +205,14 @@ def _add_batch_args(parser: argparse.ArgumentParser) -> None:
         help="do not draw image previews (they appear automatically inside Kitty)",
     )
     parser.add_argument(
+        "--proxy-media",
+        action="store_true",
+        help="route media downloads through PROXY_URL too (default: direct media, proxy only for API)",
+    )
+    parser.add_argument(
         "--no-proxy-media",
         action="store_true",
-        help="download media directly, bypassing the proxy (search still proxies)",
+        help="download media directly, bypassing the proxy (now the default)",
     )
     parser.add_argument("--no-notify", action="store_true", help="do not send desktop notifications")
 
@@ -211,11 +223,6 @@ def _prog_name() -> str:
 
 
 def _install_uvloop() -> None:
-    """Swap in uvloop when it is available.
-
-    It is a big win on a batch of many small transfers, but it is optional —
-    a missing wheel (or Windows) must not stop the CLI from starting.
-    """
     try:
         import uvloop
     except ImportError:
@@ -242,6 +249,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--limit", type=int, default=50, help="posts to show per source")
     sp.add_argument("--per-page", type=int, default=50)
     sp.add_argument("--order", choices=["", "top"], default="")
+    sp.add_argument(
+        "--no-tag-resolve",
+        action="store_true",
+        dest="no_tag_resolve",
+        help="send tags exactly as typed instead of mapping them per board",
+    )
     sp.add_argument("--json", action="store_true", help="machine readable output")
     sp.set_defaults(func=cmd_search)
 
@@ -309,13 +322,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser(
         "tags",
         parents=[_common_parser()],
-        help="tag suggestions (empty prefix lists popular tags)",
+        help="tag suggestions (empty prefix lists popular tags; --source queries that site only)",
         conflict_handler="resolve",
     )
     sp.add_argument("prefix", nargs="?", default=None, help="tag fragment (empty lists popular tags)")
     sp.add_argument("-n", "--num", type=int, default=25, help="how many suggestions")
     sp.add_argument("--pick", action="store_true", help="pick through fzf")
-    sp.add_argument("--source", default=None, help="include tags native to a source (e.g. konachan.net)")
+    sp.add_argument("--source", default=None, help="search strictly native tags of one source (e.g. konachan)")
     sp.add_argument("--all", action="store_true", help="dump the whole local tag database")
     sp.add_argument("--update", action="store_true", help="force refresh of the tag database")
     sp.set_defaults(func=cmd_tags)
@@ -355,11 +368,6 @@ def _label(key: str) -> str:
 
 
 def _print_failed_providers(failed: list[str]) -> None:
-    """Board-level problems, listed after the summary.
-
-    A board that is down (503), throttles or rejects the key only costs its own
-    batch; the remaining sources keep downloading and the reason shows up here.
-    """
     if not failed:
         return
     print("\nSources with errors (the rest of the batch is unaffected):")
@@ -383,7 +391,7 @@ def _print_summary(all_stats: dict[str, BatchStats]) -> None:
         if stats.blocked:
             print(
                 f"      {stats.blocked} media requests were refused (HTTP 401/403) —"
-                " Cloudflare is challenging this IP; try PROXY_URL in .env"
+                " Cloudflare is challenging this IP; try --proxy-media or PROXY_URL in .env"
             )
         if stats.unknown_aspect:
             print(f"      kept {stats.unknown_aspect} without board dimensions")
@@ -416,11 +424,6 @@ def _notify_body(all_stats: dict[str, BatchStats]) -> str:
 
 
 def resolve_aspect_range(args: argparse.Namespace) -> tuple[float, float] | None:
-    """Aspect window from ``--aspect-ratio`` / ``--wallpapers`` / ``--avatars``.
-
-    An explicit ``--aspect-ratio`` overrides the presets. Returns None when no
-    filtering was requested, and raises ValueError on a malformed range.
-    """
     preset = getattr(args, "aspect_range", None)
     if preset is not None:
         return preset
@@ -450,12 +453,6 @@ def resolve_rating_set(args: argparse.Namespace) -> set[str] | None:
 
 
 def resolve_concurrency(args: argparse.Namespace) -> int:
-    """Pool size for this run: ``--turbo``, then ``--concurrency``, then config.
-
-    ``--turbo`` wins over a plain ``--concurrency`` because it is the more
-    specific request, and the value is clamped so a typo cannot open hundreds
-    of sockets.
-    """
     turbo = bool(getattr(args, "turbo", False))
     explicit = getattr(args, "concurrency", None)
     if turbo and explicit is not None and explicit != TURBO_CONCURRENCY:
@@ -471,11 +468,6 @@ def resolve_concurrency(args: argparse.Namespace) -> int:
 
 
 def check_batch_args(args: argparse.Namespace) -> str | None:
-    """Return a message when the batch flags contradict each other.
-
-    argparse already rejects the preset combinations; this covers the values
-    that only fail once parsed.
-    """
     try:
         resolve_aspect_range(args)
     except ValueError as exc:
@@ -494,7 +486,7 @@ def check_batch_args(args: argparse.Namespace) -> str | None:
 
 
 async def _fixed_tags(tags: str) -> str:
-    """Nudge likely typos towards real tags before the boards are queried."""
+    """Nudge likely typos towards real tags (only when tag resolution is skipped)."""
     from .tags.suggest import correct_typos
 
     fixed, changes = await asyncio.to_thread(correct_typos, tags)
@@ -503,13 +495,55 @@ async def _fixed_tags(tags: str) -> str:
     return fixed
 
 
+async def _resolve_per_provider(
+    providers: list[Provider],
+    tags_by_provider: dict[str, str],
+    shim: ClientSettingsShim,
+) -> dict[str, Resolution]:
+    from .tags.resolver import TagCache, TagResolver
+
+    resolver = TagResolver(shim, cache=TagCache(default_db_path()))
+    try:
+        tasks = [
+            resolver.resolve(provider.key, tags_by_provider.get(provider.key, ""))
+            for provider in providers
+            if tags_by_provider.get(provider.key, "").strip()
+        ]
+        active_keys = [
+            provider.key
+            for provider in providers
+            if tags_by_provider.get(provider.key, "").strip()
+        ]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        await resolver.close()
+
+    out: dict[str, Resolution] = {}
+    for key, result in zip(active_keys, results, strict=True):
+        if isinstance(result, BaseException):
+            LOG.warning("tag resolution failed for %s: %s", key, result)
+            out[key] = Resolution(tags=tags_by_provider.get(key, ""))
+        else:
+            out[key] = result
+    return out
+
+
 async def _execute_batch(args: argparse.Namespace, db: Database) -> tuple[dict[str, BatchStats], bool, list[str]]:
     creds = load_credentials(args.env_file)
     proxy = load_proxy(args.env_file)
     providers = resolve_sources(args.source)
     args.concurrency = resolve_concurrency(args)
-    args.tags = await _fixed_tags(args.tags)
-    # The boards cannot filter by geometry, so width/height are checked locally.
+
+    # Per-site tags from TUI win over the single shared `args.tags`.
+    source_tags_map: dict[str, str] = dict(getattr(args, "source_tags", None) or {})
+    tags_by_provider: dict[str, str] = {
+        provider.key: source_tags_map.get(provider.key, args.tags) for provider in providers
+    }
+    if getattr(args, "no_tag_resolve", False):
+        for key, raw_tags in list(tags_by_provider.items()):
+            if raw_tags:
+                tags_by_provider[key] = await _fixed_tags(raw_tags)
+
     aspect_range = resolve_aspect_range(args)
     rating_set = resolve_rating_set(args)
     blacklist = load_blacklist()
@@ -522,9 +556,6 @@ async def _execute_batch(args: argparse.Namespace, db: Database) -> tuple[dict[s
     out_root = args.out or default_out_dir()
     shim = ClientSettingsShim(credentials=creds, proxy=proxy)
 
-    # Keep the database in step with the folder: rows for deleted files go.
-    # Scoped to this run's output root, so a throwaway --out cannot wipe the
-    # history of the real library.
     pruned = await db.prune_stale(under=out_root)
     if pruned.get("total"):
         LOG.info("pruned %d rows for deleted files", pruned["total"])
@@ -533,23 +564,10 @@ async def _execute_batch(args: argparse.Namespace, db: Database) -> tuple[dict[s
     all_sources_failed = False
     failed_providers: list[str] = []
 
-    # Every board spells the same idea differently — 1girl is dead on Moebooru
-    # and Solo on Zerochan — so the typed tags are resolved per source before a
-    # single query goes out. A tag a board does not have is reported, never
-    # silently searched for (which is what produced found=0).
     resolutions: dict[str, Resolution] = {}
-    if not getattr(args, "no_tag_resolve", False) and args.tags:
+    if not getattr(args, "no_tag_resolve", False) and any(v.strip() for v in tags_by_provider.values()):
         try:
-            from .tags.resolver import TagCache, resolve_for_providers
-
-            resolutions = await resolve_for_providers(
-                [provider.key for provider in providers],
-                args.tags,
-                settings=shim,
-                cache=TagCache(default_db_path()),
-            )
-        # Resolution is an aid, never a gate: a board whose tag API is down
-        # must still be searched with the tags as typed.
+            resolutions = await _resolve_per_provider(providers, tags_by_provider, shim)
         except Exception as exc:
             LOG.warning("tag resolution unavailable: %s", exc)
             resolutions = {}
@@ -561,14 +579,20 @@ async def _execute_batch(args: argparse.Namespace, db: Database) -> tuple[dict[s
             for line in provider_tags.summary_lines():
                 LOG.info("%s", line)
 
+    # Direct media downloads by default (PROXY_URL used only for API unless --proxy-media is set).
+    use_proxy_media = bool(getattr(args, "proxy_media", False)) and not bool(getattr(args, "no_proxy_media", False))
+    media_proxy = proxy if use_proxy_media else ""
+
+    parallel_sources = max(1, min(int(getattr(args, "parallel_sources", DEFAULT_PARALLEL_SOURCES) or 1), 6))
+
     async with (
-        CliProviderClient(shim, max_concurrency=4) as client,
+        CliProviderClient(shim, max_concurrency=max(4, parallel_sources * 2)) as client,
         Downloader(
             db,
             out_root=out_root,
             concurrency=args.concurrency,
             media_timeout=args.timeout,
-            proxy=("" if args.no_proxy_media else proxy),
+            proxy=media_proxy,
             force=args.force,
             sidecar=args.sidecar,
             checksum=args.checksum,
@@ -584,53 +608,132 @@ async def _execute_batch(args: argparse.Namespace, db: Database) -> tuple[dict[s
             adaptive=not args.no_adaptive,
         ) as downloader,
     ):
-        for provider in providers:
-            provider_tags = resolutions.get(provider.key)
-            # A board that knows none of the typed tags is still searched with
-            # them: on a Moebooru board the "top" ordering then answers from the
-            # board's own weekly listing. The mapping is reported either way, so
-            # an empty batch is never a silent mystery.
-            tags = provider_tags.tags if provider_tags and provider_tags.tags else args.tags
-            run_id = await db.start_run(provider.key, tags)
-            try:
-                stats = await downloader.run_batch(
-                    client,
-                    provider,
-                    tags,
-                    limit=args.limit,
-                    per_page=args.per_page,
-                    order=args.order,
+        if len(providers) == 1 or parallel_sources == 1:
+            for provider in providers:
+                provider_tags = resolutions.get(provider.key)
+                raw_tags = tags_by_provider.get(provider.key, "")
+                tags = provider_tags.tags if provider_tags and provider_tags.tags else raw_tags
+                run_id = await db.start_run(provider.key, tags)
+                try:
+                    stats = await downloader.run_batch(
+                        client,
+                        provider,
+                        tags,
+                        limit=args.limit,
+                        per_page=args.per_page,
+                        order=args.order,
+                    )
+                except ProviderError as exc:
+                    all_sources_failed = True
+                    failed_providers.append(f"{provider.key} ({exc})")
+                    LOG.warning("%s: %s", provider.title, exc)
+                    await db.finish_run(run_id, found=0, filtered=0, downloaded=0, skipped=0, failed=0)
+                    continue
+                await db.finish_run(
+                    run_id,
+                    found=stats.found,
+                    filtered=stats.filtered,
+                    downloaded=stats.downloaded,
+                    skipped=stats.skipped,
+                    failed=stats.failed,
                 )
-            except ProviderError as exc:
-                # A board can be down, throttling or rejecting the key; that
-                # only costs its own batch, so record the reason and move on.
-                all_sources_failed = True
-                failed_providers.append(f"{provider.key} ({exc})")
-                LOG.warning("%s: %s", provider.title, exc)
-                await db.finish_run(run_id, found=0, filtered=0, downloaded=0, skipped=0, failed=0)
-                continue
-            await db.finish_run(
-                run_id,
-                found=stats.found,
-                filtered=stats.filtered,
-                downloaded=stats.downloaded,
-                skipped=stats.skipped,
-                failed=stats.failed,
+                all_stats[provider.key] = stats
+        else:
+            # Multi-source parallel mode: 2-3 boards stream concurrently through the shared pool.
+            shared_bar = (
+                TransferProgress() if (not args.no_progress) and sys.stdout.isatty() else None
             )
-            all_stats[provider.key] = stats
-        # After every board is done, so the gallery never fights the live bar.
+            if shared_bar is not None:
+                downloader._bar = shared_bar
+                shared_bar.start(f"{len(providers)} boards", 0)
+
+            board_sem = asyncio.Semaphore(parallel_sources)
+            total_failures = 0
+
+            async def _shared_monitor() -> None:
+                seen_failures = 0
+                while True:
+                    await asyncio.sleep(ADAPTIVE_INTERVAL)
+                    now = time.monotonic()
+                    window = now - downloader._window_start
+                    speed = downloader._window_bytes / window if window > 0 else 0.0
+                    downloader._window_bytes = 0
+                    downloader._window_start = now
+                    if shared_bar is not None:
+                        shared_bar.adaptive_note(downloader._pool.limit, speed)
+                    await downloader._adapt_pool(speed, total_failures, seen_failures)
+                    seen_failures = total_failures
+
+            async def _run_one(provider: Provider) -> None:
+                nonlocal all_sources_failed, total_failures
+                provider_tags = resolutions.get(provider.key)
+                raw_tags = tags_by_provider.get(provider.key, "")
+                tags = provider_tags.tags if provider_tags and provider_tags.tags else raw_tags
+                async with board_sem:
+                    run_id = await db.start_run(provider.key, tags)
+                    try:
+                        stats = await downloader.run_batch(
+                            client,
+                            provider,
+                            tags,
+                            limit=args.limit,
+                            per_page=args.per_page,
+                            order=args.order,
+                            shared_bar=shared_bar,
+                        )
+                    except ProviderError as exc:
+                        all_sources_failed = True
+                        failed_providers.append(f"{provider.key} ({exc})")
+                        LOG.warning("%s: %s", provider.title, exc)
+                        await db.finish_run(run_id, found=0, filtered=0, downloaded=0, skipped=0, failed=0)
+                        return
+                    total_failures += stats.failed
+                    await db.finish_run(
+                        run_id,
+                        found=stats.found,
+                        filtered=stats.filtered,
+                        downloaded=stats.downloaded,
+                        skipped=stats.skipped,
+                        failed=stats.failed,
+                    )
+                    all_stats[provider.key] = stats
+
+            monitor_task = asyncio.create_task(_shared_monitor()) if not args.no_adaptive else None
+            try:
+                await asyncio.gather(*(_run_one(provider) for provider in providers))
+            finally:
+                if monitor_task is not None:
+                    monitor_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await monitor_task
+                if shared_bar is not None:
+                    shared_bar.stop()
+                    downloader._bar = None
+
         downloader.show_previews()
     return all_stats, all_sources_failed, failed_providers
 
 
 async def cmd_search(args: argparse.Namespace) -> int:
     shim = ClientSettingsShim(credentials=load_credentials(args.env_file), proxy=load_proxy(args.env_file))
-    args.tags = await _fixed_tags(args.tags)
+    providers = resolve_sources(args.source)
+    tags_by_provider = {provider.key: args.tags for provider in providers}
+    resolutions: dict[str, Resolution] = {}
+    if not getattr(args, "no_tag_resolve", False) and args.tags:
+        try:
+            resolutions = await _resolve_per_provider(providers, tags_by_provider, shim)
+        except Exception as exc:
+            LOG.warning("tag resolution unavailable: %s", exc)
+    else:
+        args.tags = await _fixed_tags(args.tags)
+
     found: list[tuple[str, Post]] = []
     async with CliProviderClient(shim, max_concurrency=4) as client:
-        for provider in resolve_sources(args.source):
+        for provider in providers:
+            resolved = resolutions.get(provider.key)
+            query_tags = resolved.tags if resolved and resolved.tags else args.tags
             posts = await Downloader.collect_posts(
-                client, provider.key, args.tags, args.limit, args.per_page, args.order
+                client, provider.key, query_tags, args.limit, args.per_page, args.order
             )
             found.extend((provider.key, post) for post in posts)
 
@@ -715,9 +818,9 @@ async def cmd_tui(args: argparse.Namespace) -> int:
 
     args.source = ",".join(answers["sources"])
     args.tags = answers["tags"]
+    args.source_tags = answers.get("source_tags") or {}
     args.limit = answers["limit"]
     args.out = answers.get("out") or args.out
-    # The wizard's value comes from the saved setting; an explicit flag still wins.
     if answers.get("concurrency") and args.concurrency is None and not args.turbo:
         args.concurrency = answers["concurrency"]
     args.order = answers.get("order") or args.order
@@ -726,7 +829,6 @@ async def cmd_tui(args: argparse.Namespace) -> int:
     args.checksum = bool(options.get("checksum"))
     args.force = bool(options.get("force"))
     args.no_notify = not options.get("notify", True)
-    # The wizard already resolved the geometry and wrote the blacklist file.
     args.aspect_range = answers.get("aspect")
     args.aspect_ratio = None
     args.wallpapers = args.avatars = False
@@ -775,12 +877,6 @@ async def cmd_status(args: argparse.Namespace) -> int:
 
 
 async def cmd_blacklist(args: argparse.Namespace) -> int:
-    """Show or edit the exclusions.
-
-    The saved list and the built-in list are kept apart everywhere: ``list``
-    shows both under their own heading, ``clear`` empties only the saved one,
-    and nothing here can touch the built-in tags.
-    """
     from .blacklist import default_blacklist_path, split_blacklist
 
     if args.action == "list":
@@ -824,14 +920,12 @@ async def cmd_blacklist(args: argparse.Namespace) -> int:
 
 
 def _print_blacklist(tags: set[str]) -> None:
-    """List the blacklist grouped by family, previewing what each root pulls in."""
     from .tags.families import TAG_FAMILIES, family_preview
 
     members: dict[str, str] = {}
     for family, extra in TAG_FAMILIES.items():
         for tag in extra:
             members.setdefault(tag, family)
-    # A root tag names its own family, so `ai` belongs with `ai_generated`.
     for family in TAG_FAMILIES:
         members.setdefault(family, family)
 
@@ -840,7 +934,6 @@ def _print_blacklist(tags: set[str]) -> None:
     for tag in known:
         family = members.get(tag)
         if tag in TAG_FAMILIES:
-            # The root is the family: show which tags it actually blocks.
             print(f"  {tag:<{width}}  {family_preview(tag)}")
         elif family:
             print(f"  {tag:<{width}}  {family}")
@@ -852,7 +945,6 @@ async def cmd_prune_stale(args: argparse.Namespace) -> int:
     db = Database(args.db or default_db_path())
     await db.open()
     try:
-        # Without --all we only touch paths under the chosen output root.
         scope = None if args.all else (args.out or default_out_dir())
         result = await db.prune_stale(dry_run=args.dry_run, under=scope)
     finally:
@@ -869,13 +961,6 @@ async def cmd_prune_stale(args: argparse.Namespace) -> int:
 
 
 async def cmd_migrate_layout(args: argparse.Namespace) -> int:
-    """Move an old ``<source>/<rating>`` library into the current layout.
-
-    Each still is classified by its own pixels; a film needs no measurement
-    because every film goes to ``videos/``. The recorded ``file_path`` values
-    follow the files, which is what keeps ``sync`` from re-downloading the whole
-    library afterwards.
-    """
     from . import migrate
 
     out_root = Path(args.out).expanduser() if args.out else default_out_dir()
@@ -891,8 +976,6 @@ async def cmd_migrate_layout(args: argparse.Namespace) -> int:
         plan = migrate.build_plan(out_root)
         result = migrate.apply_plan(plan, dry_run=args.dry_run)
 
-        # Only rows the plan actually moved need rewriting; anything else keeps
-        # whatever path it had.
         path_by_name = {move.source_path.name: str(move.target_path) for move in result.moved}
         updates = [
             (uid, path_by_name[Path(file_path).name])
@@ -957,9 +1040,6 @@ async def cmd_config(args: argparse.Namespace) -> int:
             return 2
         stored = get_setting(args.key)
         if args.key == "concurrency":
-            # Show the value a run would actually use: the environment can
-            # override the stored setting, and an unset key should still answer
-            # the question rather than print an empty line.
             print(default_concurrency())
         else:
             print(stored)
@@ -984,47 +1064,57 @@ async def cmd_config(args: argparse.Namespace) -> int:
 
 async def cmd_tags(args: argparse.Namespace) -> int:
     from .tags.commands import local_hints_async, popular_tags
-    from .tags.store import ensure_db, fetch_site_tags
+    from .tags.store import ensure_db, fetch_site_tags, open_tag_session
     from .tags.suggest import suggest_tags
 
-    await ensure_db(force=args.update)
-
-    if args.all:
-        from .tags.store import load_db
-
-        data = await load_db()
-        hints = data.names if data is not None else await popular_tags(max(args.num, 100))
-        for tag in hints:
-            print(tag)
-        return 0
-
     limit = max(1, min(args.num, 50))
-    if args.prefix:
-        # Local database first: it is not board specific and never rate limits.
-        hints = await local_hints_async(args.prefix, limit)
-        if not hints:
-            try:
-                hints = await suggest_tags(args.prefix, limit)
-            finally:
-                from .tags.suggest import close_session
 
-                await close_session()
-        if args.source:
-            creds = load_credentials(args.env_file).get(args.source)
-            async with aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=30), proxy=load_proxy(args.env_file) or None
-            ) as session:
-                site_tags = await fetch_site_tags(args.source, session, args.prefix, creds.for_url() if creds else None)
-            if site_tags:
-                seen = set(hints)
-                for tag in site_tags:
-                    if tag.startswith(args.prefix.strip().lower()) and tag not in seen:
-                        seen.add(tag)
-                        hints.append(tag)
-                    if len(hints) >= limit:
-                        break
+    # Strict per-site mode: query ONLY the requested board's native tag API
+    # without mixing in Danbooru CSV suggestions.
+    if args.source:
+        if args.source not in PROVIDERS:
+            available = ", ".join(sorted(PROVIDERS))
+            print(f"Unknown source: {args.source!r} (available: {available})", file=sys.stderr)
+            return 2
+        if not args.prefix:
+            print(f"Pass a prefix to search native tags on {args.source}: bdl tags <prefix> --source {args.source}")
+            return 2
+        creds = load_credentials(args.env_file).get(args.source)
+        session, resolver = open_tag_session(proxy=load_proxy(args.env_file), timeout=20.0)
+        try:
+            site_tags = await fetch_site_tags(
+                args.source,
+                session,
+                args.prefix,
+                creds.for_url() if creds else None,
+            )
+        finally:
+            await session.close()
+            await resolver.close()
+        hints = site_tags[:limit]
     else:
-        hints = await popular_tags(limit)
+        await ensure_db(force=args.update)
+
+        if args.all:
+            from .tags.store import load_db
+
+            data = await load_db()
+            hints = data.names if data is not None else await popular_tags(max(args.num, 100))
+            for tag in hints:
+                print(tag)
+            return 0
+
+        if args.prefix:
+            hints = await local_hints_async(args.prefix, limit)
+            if not hints:
+                try:
+                    hints = await suggest_tags(args.prefix, limit)
+                finally:
+                    from .tags.suggest import close_session
+
+                    await close_session()
+        else:
+            hints = await popular_tags(limit)
 
     if not hints:
         print("No suggestions.")
@@ -1057,8 +1147,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     restore_blocking()
     parser = build_parser()
     argv = list(sys.argv[1:] if argv is None else argv)
-    # Bare `bdl` opens the wizard, but only on a terminal: a script that
-    # forgot its subcommand should get usage, not a prompt it cannot answer.
     if not argv:
         if not sys.stdin.isatty():
             parser.print_help()
@@ -1077,7 +1165,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("\nInterrupted.", file=sys.stderr)
         return 130
     except BrokenPipeError:
-        # stdout was closed early (e.g. `... | head`); that is not an error.
         with contextlib.suppress(OSError):
             os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return 0

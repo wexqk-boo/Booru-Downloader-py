@@ -104,7 +104,8 @@ def test_tbib_legacy_parse() -> None:
 def test_e621_build_url() -> None:
     provider = PROVIDERS["e621"]
     url = provider.build_url("miku", 1, 100, {})
-    assert url == "https://e621.net/posts.json?tags=miku&limit=100"
+    assert url == "https://e621.net/posts.json?tags=miku&limit=100&page=1"
+    assert provider.build_url("miku", 3, 50, {}).endswith("page=3")
     top = provider.build_url("miku", 1, 100, {}, order="top")
     assert "order%3Ascore" in top
 
@@ -147,7 +148,9 @@ def test_danbooru_build_url() -> None:
     url = provider.build_url("miku", 1, 100, {})
     assert url == "https://danbooru.donmai.us/posts.json?tags=miku&limit=100&page=1"
     assert provider.build_url("miku", 2, 20, {}).endswith("page=2")
-    assert "search%5Border%5D=score" in provider.build_url("miku", 1, 100, {}, order="top")
+    assert "order%3Ascore" in provider.build_url("miku", 1, 100, {}, order="top")
+    authed = provider.build_url("miku", 1, 100, {"login": "u", "api_key": "k"})
+    assert "login=u" in authed and "api_key=k" in authed
 
 
 def test_danbooru_parse_payload() -> None:

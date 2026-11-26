@@ -1,11 +1,5 @@
 """Per-board tag resolution: make a typed tag valid for the board being queried.
 
-A tag list written for one board rarely fits another. ``1girl`` is the everyday
-spelling on danbooru and its clones, but a Moebooru board (konachan, yande.re,
-sakugabooru) does not serve it at all — the search returns zero posts — while
-Zerochan redirects it to ``Solo`` and writes multi-word names with spaces
-rather than underscores. Sending the raw list produces silent ``found=0``.
-
 Resolution runs in tiers, cheapest and most certain first:
 
 1. the tag is already valid on the board (its own tag API lists it exactly);
@@ -29,19 +23,15 @@ from urllib.parse import quote_plus, unquote
 
 import aiohttp
 
+from .. import USER_AGENT, XBOORU_HEADERS
 from ..config import default_db_path
 from ..filters import canonical
+from ..net.doh import DoHResolver
 from .store import SITE_TAG_API
 
 LOG = logging.getLogger(__name__)
 
 #: Exact-name lookup, ``{tag}`` substituted from the input.
-#:
-#: The prefix search in ``SITE_TAG_API`` cannot decide whether a tag exists:
-#: Moebooru's ``?name=`` is a *substring* match (asking for ``long_hair`` also
-#: returns ``absurdly_long_hair``) and a Gelbooru board's ``name_pattern`` is
-#: unordered, so the exact row can sit past the result limit. These endpoints
-#: answer with the tag that matches the name exactly.
 SITE_TAG_EXACT: dict[str, str] = {
     "rule34": "https://api.rule34.xxx/index.php?page=dapi&s=tag&q=index&name={tag}",
     "gelbooru": "https://gelbooru.com/index.php?page=dapi&s=tag&q=index&name={tag}",
@@ -57,32 +47,13 @@ SITE_TAG_EXACT: dict[str, str] = {
     "danbooru": "https://danbooru.donmai.us/tags.json?search%5Bname%5D={tag}&limit=5",
 }
 
-#: HTTP redirects, which zerochan uses to name a tag's canonical spelling.
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
-
-#: Boards whose exact lookup answers in dapi XML rather than JSON.
 _XML_EXACT = frozenset({"rule34", "gelbooru", "safebooru", "xbooru", "tbib"})
-
-#: Boards whose tag API is itself behind an API key. Measured: gelbooru answers
-#: the tag endpoint with HTTP 401 and rule34 with a "Missing authentication"
-#: document when the key is absent, so the tag would look nonexistent.
 _AUTH_TAG_API = frozenset({"rule34", "gelbooru"})
-
-#: How long a resolved tag stays good. Boards rename tags rarely, so a week is
-#: ample and saves a request per tag on every run.
 CACHE_TTL = 7 * 24 * 3600.0
-
-#: Prefixes that carry no search meaning and must survive resolution untouched.
 _META_PREFIXES = ("rating:", "order:", "status:", "score:", "sort:", "user:", "id:")
 
-#: Cross-engine correspondences, keyed by the *canonical* danbooru-ish spelling.
-#: Only entries that were confirmed against a live board belong here: a wrong
-#: mapping is worse than none, because it turns a visible empty result into a
-#: wrong one.
 CROSS_ENGINE: dict[str, dict[str, str]] = {
-    # Danbooru's 1girl/1boy counting tags have no Moebooru equivalent; a Moebooru
-    # board serves "1girl" as a dead tag. Zerochan spells it Solo / Two Girls,
-    # and e621 records the alias to female/male in its own alias table.
     "1girl": {"zerochan": "Solo", "e621": "female", "e926": "female"},
     "solo": {"zerochan": "Solo"},
     "1boy": {"zerochan": "Solo", "e621": "male", "e926": "male"},
@@ -92,19 +63,12 @@ CROSS_ENGINE: dict[str, dict[str, str]] = {
     "1girls": {"zerochan": "Solo"},
 }
 
-#: Per-board alias lookup, ``{tag}`` substituted from the input.
-#:
-#: A Moebooru board cannot be asked for its whole alias table — the listing
-#: caps at 20 arbitrary rows and rate-limits past that — so its endpoint is not
-#: listed here; the cross-engine table and the closest-tag tier cover it. The
-#: boards below answer a *targeted* "is this an alias, and of what?" query.
 _ALIAS_URLS: dict[str, str] = {
     "danbooru": "https://danbooru.donmai.us/tag_aliases.json?search%5Bantecedent_name%5D={tag}&limit=5",
     "e621": "https://e621.net/tag_aliases.json?search%5Bantecedent_name%5D={tag}&limit=5",
     "e926": "https://e926.net/tag_aliases.json?search%5Bantecedent_name%5D={tag}&limit=5",
 }
 
-#: Similarity below which the closest tag is too different to be worth using.
 MATCH_CUTOFF = 0.72
 
 
@@ -117,16 +81,23 @@ def _is_meta(tag: str) -> bool:
 
 
 def _normalized(name: str) -> str:
-    """A tag name with only the differences boards disagree about removed.
-
-    Spaces become underscores, because that is the one spelling difference every
-    engine tolerates. Applying ``canonical()`` here would be wrong: it also
-    strips a leading ``_`` or ``#``, yet Moebooru really does store ``_long_hair``
-    and ``#cat`` as tags distinct from ``long_hair`` and ``cat``. Collapsing them
-    would report an exact match for a tag the board does not have — the very
-    failure this resolver exists to prevent.
-    """
     return name.strip().lower().replace(" ", "_")
+
+
+def _headers_for_provider(provider: str) -> dict[str, str]:
+    from ..providers import E621_USER_AGENT, ZEROCHAN_USER_AGENT
+
+    if provider == "zerochan":
+        return {
+            "User-Agent": ZEROCHAN_USER_AGENT,
+            "Accept": "application/json, text/plain, */*",
+            "Referer": "https://www.zerochan.net/",
+        }
+    if provider in ("e621", "e926"):
+        return {"User-Agent": E621_USER_AGENT, "Accept": "application/json"}
+    if provider == "xbooru":
+        return dict(XBOORU_HEADERS)
+    return {"User-Agent": USER_AGENT, "Accept": "application/json, application/xml, */*"}
 
 
 def _similar(a: str, b: str) -> float:
@@ -137,10 +108,8 @@ def _similar(a: str, b: str) -> float:
         return 0.0
     if left == right:
         return 1.0
-    # A prefix relationship (``long`` vs ``long_hair``) is a strong hint.
     if left.startswith(right) or right.startswith(left):
         return 0.85
-    # Cheap edit-distance-free score: shared prefix plus length ratio.
     shared = 0
     for x, y in zip(left, right, strict=False):
         if x != y:
@@ -151,13 +120,7 @@ def _similar(a: str, b: str) -> float:
 
 
 class Unknown:
-    """The board could not be asked — which is *not* "the board has no such tag".
-
-    The distinction matters more than it looks. A tag API behind an absent API
-    key answers 401, and treating that as "absent" both hides the tag from the
-    search and caches the lie for a week. An unresolvable answer must leave the
-    tag alone instead.
-    """
+    """The board could not be asked — which is *not* 'the board has no such tag'."""
 
 
 _UNKNOWN = Unknown()
@@ -169,7 +132,7 @@ class ResolvedTag:
 
     original: str
     resolved: str = ""
-    #: board | cross-engine | alias | closest | unchanged | missing
+    #: board | cross-engine | alias | closest | typo | unchanged | missing | unknown
     how: str = "unchanged"
     candidates: tuple[str, ...] = ()
 
@@ -179,7 +142,6 @@ class ResolvedTag:
 
     @property
     def unknown(self) -> bool:
-        """True when the board could not be asked, so nothing was concluded."""
         return self.how == "unknown"
 
 
@@ -192,7 +154,6 @@ class Resolution:
 
     @property
     def missing(self) -> list[ResolvedTag]:
-        """Input tags this board does not know (excluding ones never asked about)."""
         return [item for item in self.items if not item.ok and not item.unknown]
 
     @property
@@ -200,7 +161,6 @@ class Resolution:
         return [item for item in self.items if item.ok and item.resolved != item.original]
 
     def summary_lines(self) -> list[str]:
-        """Human lines for the run summary: what moved, what was dropped."""
         lines: list[str] = []
         for item in self.changed:
             lines.append(f"   {item.original} -> {item.resolved}  ({item.how})")
@@ -212,12 +172,7 @@ class Resolution:
 
 
 class TagCache:
-    """Resolved tags, kept in the download database with a TTL.
-
-    The same SQLite file the downloads live in is used on purpose: it already
-    exists, is already the tool's durable state, and needs no second location to
-    document or clean up.
-    """
+    """Resolved tags, kept in the download database with a TTL."""
 
     def __init__(self, path: Path | str | None = None, *, ttl: float = CACHE_TTL) -> None:
         self._path = Path(path) if path else _db_path()
@@ -247,7 +202,6 @@ class TagCache:
         return self._db
 
     async def get(self, provider: str, tag: str) -> tuple[str, str] | None:
-        """Cached answer for this pair, if it is still fresh."""
         db = await self._connect()
         cursor = await db.execute(
             "SELECT resolved, how, resolved_at FROM tag_resolutions WHERE provider = ? AND input_tag = ?",
@@ -280,7 +234,6 @@ class TagCache:
         await db.commit()
 
     async def put_missing(self, provider: str, tag: str) -> None:
-        """Remember that a tag has no answer, so it is not re-queried every run."""
         await self.put(provider, tag, "", "missing")
 
     async def clear(self) -> int:
@@ -309,14 +262,20 @@ class TagResolver:
         self._cache = cache or TagCache()
         self._timeout = timeout
         self._session: aiohttp.ClientSession | None = None
+        self._resolver: DoHResolver | None = None
 
     async def _http(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
             proxy = getattr(self._settings, "proxy", None) or None
+            self._resolver = DoHResolver(proxy=proxy)
+            connector = aiohttp.TCPConnector(
+                limit=16, ttl_dns_cache=300, enable_cleanup_closed=True, resolver=self._resolver
+            )
             self._session = aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=self._timeout),
+                timeout=aiohttp.ClientTimeout(total=self._timeout, connect=5, sock_read=10),
+                connector=connector,
                 proxy=proxy,
-                headers={"User-Agent": "bdl-tag-resolver/1.0", "Accept": "application/json"},
+                headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
             )
         return self._session
 
@@ -324,14 +283,12 @@ class TagResolver:
         if self._session is not None and not self._session.closed:
             await self._session.close()
         self._session = None
+        if self._resolver is not None:
+            await self._resolver.close()
+            self._resolver = None
         await self._cache.close()
 
     def _auth_params(self, provider: str) -> str:
-        """The query suffix a keyed tag API needs, or an empty string.
-
-        Without it gelbooru answers 401 and rule34 a "Missing authentication"
-        document, and every tag would be reported as absent from the board.
-        """
         if provider not in _AUTH_TAG_API:
             return ""
         creds = getattr(self._settings, "credentials_for", None)
@@ -339,17 +296,15 @@ class TagResolver:
             return ""
         try:
             pairs = creds(provider) or {}
-        # A settings shim that does not know this board has no key to give.
         except Exception:
             return ""
         return "".join(f"&{quote_plus(str(k))}={quote_plus(str(v))}" for k, v in pairs.items() if v)
 
-    async def _get_json(self, url: str) -> object | Unknown | None:
-        """The decoded body, ``None`` for a body that is not JSON, ``Unknown``
-        when the board never gave a usable answer at all."""
+    async def _get_json(self, url: str, provider: str = "") -> object | Unknown | None:
+        headers = _headers_for_provider(provider) if provider else None
         try:
             session = await self._http()
-            async with session.get(url) as response:
+            async with session.get(url, headers=headers) as response:
                 if response.status != 200:
                     LOG.debug("tag API %s answered HTTP %d", url, response.status)
                     return _UNKNOWN
@@ -362,15 +317,7 @@ class TagResolver:
         except json.JSONDecodeError:
             return None
 
-    async def exact_tag(self, provider: str, tag: str) -> str | None:
-        """The board's own name for *tag*, if it holds that tag at all.
-
-        This is what decides whether a tag is valid. A prefix search cannot do
-        it: Moebooru answers ``?name=`` with every tag *containing* the string
-        and a Gelbooru board's ``name_pattern`` comes back unordered, so the
-        exact row may never be in the window. Here the query asks for the name
-        itself and only an exact hit is accepted.
-        """
+    async def exact_tag(self, provider: str, tag: str) -> str | Unknown | None:
         if provider == "zerochan":
             return await self._zerochan_tag(tag)
         template = SITE_TAG_EXACT.get(provider)
@@ -378,14 +325,15 @@ class TagResolver:
             return None
         url = template.format(tag=quote_plus(_normalized(tag))) + self._auth_params(provider)
         if provider in _XML_EXACT:
-            return await self._exact_from_xml(url, tag)
-        payload = await self._get_json(url)
+            return await self._exact_from_xml(url, tag, provider)
+        payload = await self._get_json(url, provider)
         if isinstance(payload, Unknown):
             return payload
-        if not isinstance(payload, list):
+        items = payload.get("tags") if isinstance(payload, dict) else payload
+        if not isinstance(items, list):
             return None
         wanted = _normalized(tag)
-        for item in payload:
+        for item in items:
             if not isinstance(item, dict):
                 continue
             name = item.get("name") or item.get("tag") or item.get("tag_name")
@@ -393,19 +341,12 @@ class TagResolver:
                 return str(name).strip().lower()
         return None
 
-    async def _zerochan_tag(self, tag: str) -> str | None:
-        """Zerochan's tag API is its redirect.
-
-        Asking for a tag answers one of three ways, and each is a fact:
-        ``301`` with a ``Location`` naming the canonical spelling (underscores
-        are wrong there — multi-word tags use spaces), ``500`` for a tag that
-        exists as typed, and ``404`` for one the board does not have.
-        """
+    async def _zerochan_tag(self, tag: str) -> str | Unknown | None:
         session = await self._http()
         path = quote_plus(tag.strip().replace("_", " "))
         url = f"https://www.zerochan.net/{path}?json&l=1"
         try:
-            async with session.get(url, allow_redirects=False) as response:
+            async with session.get(url, headers=_headers_for_provider("zerochan"), allow_redirects=False) as response:
                 if response.status in REDIRECT_STATUSES:
                     location = response.headers.get("Location", "")
                     target = location.rsplit("/", 1)[-1]
@@ -415,19 +356,15 @@ class TagResolver:
         except (TimeoutError, aiohttp.ClientError) as exc:
             LOG.debug("zerochan tag lookup failed for %s: %s", tag, exc)
             return _UNKNOWN
-        return None  # 404: zerochan does not have this tag
+        return None
 
-    async def _exact_from_xml(self, url: str, tag: str) -> str | None:
-        """The same exact check for a dapi board, whose answer is XML.
-
-        Two shapes are in use: gelbooru nests ``<name>`` as a child element,
-        while xbooru and safebooru put it in a ``name`` attribute.
-        """
+    async def _exact_from_xml(self, url: str, tag: str, provider: str = "") -> str | Unknown | None:
         import xml.etree.ElementTree as ET
 
+        headers = _headers_for_provider(provider) if provider else None
         try:
             session = await self._http()
-            async with session.get(url) as response:
+            async with session.get(url, headers=headers) as response:
                 if response.status != 200:
                     LOG.debug("tag API %s answered HTTP %d", url, response.status)
                     return _UNKNOWN
@@ -446,20 +383,19 @@ class TagResolver:
         return None
 
     async def board_tags(self, provider: str, tag: str) -> list[tuple[str, int]]:
-        """Prefix search on the board's own tag API: [(name, count), ...].
-
-        Used to offer candidates when an exact match does not exist, so a typo
-        can be pointed at the nearest real tag.
-        """
         pattern = SITE_TAG_API.get(provider)
         if not pattern:
             return []
-        url = pattern.format(prefix=quote_plus(tag.replace(" ", "_"))) + self._auth_params(provider)
-        payload = await self._get_json(url)
-        if not isinstance(payload, list):
+        query_prefix = tag.replace("_", " ") if provider == "zerochan" else tag.replace(" ", "_")
+        url = pattern.format(prefix=quote_plus(query_prefix)) + self._auth_params(provider)
+        if provider in _XML_EXACT:
+            return await self._board_tags_xml(url, provider)
+        payload = await self._get_json(url, provider)
+        items = payload.get("tags") if isinstance(payload, dict) else payload
+        if not isinstance(items, list):
             return []
         found: list[tuple[str, int]] = []
-        for item in payload:
+        for item in items:
             if not isinstance(item, dict):
                 continue
             name = item.get("name") or item.get("tag") or item.get("tag_name")
@@ -472,18 +408,38 @@ class TagResolver:
                 found.append((str(name).strip().lower(), 0))
         return found
 
-    async def _alias_of(self, provider: str, tag: str) -> str | None:
-        """The canonical tag this board lists *tag* as an alias of, if any.
+    async def _board_tags_xml(self, url: str, provider: str) -> list[tuple[str, int]]:
+        import xml.etree.ElementTree as ET
 
-        Fetched per tag rather than per run: the only boards that answer this
-        are the ones whose alias table cannot be dumped, and the answer is
-        cached in SQLite for a week anyway. A board that never sees the tag
-        twice pays one request; one that does, pays none.
-        """
+        try:
+            session = await self._http()
+            async with session.get(url, headers=_headers_for_provider(provider)) as response:
+                if response.status != 200:
+                    return []
+                text = await response.text()
+        except (TimeoutError, aiohttp.ClientError):
+            return []
+        try:
+            root = ET.fromstring(text)
+        except ET.ParseError:
+            return []
+        found: list[tuple[str, int]] = []
+        for item in root.iter("tag"):
+            name = item.get("name") or item.findtext("name") or ""
+            if not name:
+                continue
+            raw_count = item.get("count") or item.findtext("count") or "0"
+            try:
+                found.append((str(name).strip().lower(), int(raw_count)))
+            except (TypeError, ValueError):
+                found.append((str(name).strip().lower(), 0))
+        return found
+
+    async def _alias_of(self, provider: str, tag: str) -> str | None:
         template = _ALIAS_URLS.get(provider)
         if not template:
             return None
-        payload = await self._get_json(template.format(tag=quote_plus(_normalized(tag))))
+        payload = await self._get_json(template.format(tag=quote_plus(_normalized(tag))), provider)
         if not isinstance(payload, list):
             return None
         wanted = _normalized(tag)
@@ -511,9 +467,6 @@ class TagResolver:
             return ResolvedTag(original=clean, resolved=resolved, how=how)
 
         answer = await self._resolve_uncached(provider, clean)
-        # The unknown case is tested first on purpose. Its answer keeps the tag
-        # as typed so the search still uses it, which makes ``.ok`` true; taking
-        # that for a successful resolution would cache the failure for a week.
         if answer.unknown:
             LOG.debug("could not ask %s about %r; leaving it as typed", provider, clean)
         elif answer.ok:
@@ -525,17 +478,14 @@ class TagResolver:
     async def _resolve_uncached(self, provider: str, tag: str) -> ResolvedTag:
         variants = {tag.strip().lower(), _normalized(tag)}
 
-        # 1. the board holds this tag exactly (its own name for it wins).
+        # 1. exact match on the board itself.
         exact = await self.exact_tag(provider, tag)
         if isinstance(exact, Unknown):
-            # The board could not be asked. Leave the tag exactly as typed and
-            # conclude nothing: an unreachable tag API is not evidence of an
-            # absent tag.
             return ResolvedTag(original=tag, resolved=tag, how="unknown")
         if exact:
             return ResolvedTag(original=tag, resolved=exact, how="board")
 
-        # 2. the cross-engine table.
+        # 2. cross-engine table.
         for variant in variants:
             mapped = CROSS_ENGINE.get(variant, {}).get(provider)
             if mapped:
@@ -546,7 +496,7 @@ class TagResolver:
         if alias:
             return ResolvedTag(original=tag, resolved=alias, how="alias")
 
-        # 4. the closest tag with the highest count, if it is close enough.
+        # 4. closest tag on the board by count + similarity.
         board = await self.board_tags(provider, tag)
         ranked = sorted(board, key=lambda pair: pair[1], reverse=True)
         candidates = tuple(name for name, _count in ranked[:5])
@@ -563,10 +513,15 @@ class TagResolver:
     async def resolve(self, provider: str, tags: str) -> Resolution:
         """A whole tag string, resolved tag by tag, order preserved."""
         items: list[ResolvedTag] = []
-        for chunk in tags.split():
+        raw_chunks = [part.strip() for part in tags.split(",") if part.strip()] if (
+            provider == "zerochan" and "," in tags
+        ) else tags.split()
+        for chunk in raw_chunks:
             items.append(await self.resolve_tag(provider, chunk))
         kept = [item.resolved for item in items if item.ok]
-        return Resolution(tags=" ".join(kept), items=items)
+        # Preserve multi-word Zerochan tags (e.g. "Two Girls") without splitting on spaces.
+        joined = ",".join(tag.replace(" ", "+") for tag in kept) if provider == "zerochan" else " ".join(kept)
+        return Resolution(tags=joined, items=items)
 
 
 async def resolve_for_providers(
@@ -576,11 +531,7 @@ async def resolve_for_providers(
     settings: object | None = None,
     cache: TagCache | None = None,
 ) -> dict[str, Resolution]:
-    """Resolve the same tag string for several boards at once.
-
-    Boards are queried concurrently, because one board's tag API should not
-    delay another's — the whole point is to reach every source on the first try.
-    """
+    """Resolve the same tag string for several boards at once."""
     resolver = TagResolver(settings, cache=cache)
     try:
         results = await asyncio.gather(

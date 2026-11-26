@@ -1,8 +1,9 @@
-"""Local Danbooru tag database (danbooru.csv from a1111-sd-webui-tagcomplete).
+"""Local Danbooru tag database and native per-site tag search.
 
-Rows look like ``name,count,category,"aliases"``. The CSV is cached in
-``~/.local/share/bdl/danbooru-tags.csv`` and refreshed once per ``REFRESH_TTL``;
-without network we fall back to the bundled dictionary.
+Rows in the Danbooru CSV look like ``name,count,category,"aliases"``. The CSV
+is cached in ``~/.local/share/bdl/danbooru-tags.csv`` and refreshed once per
+``REFRESH_TTL``; per-site prefix queries hit each board's own tag API with DoH
+and a 24-hour disk cache.
 """
 
 from __future__ import annotations
@@ -19,8 +20,9 @@ from urllib.parse import quote_plus
 
 import aiohttp
 
-from .. import USER_AGENT
+from .. import USER_AGENT, XBOORU_HEADERS
 from ..config import xdg_cache_home, xdg_data_home
+from ..net.doh import DoHResolver
 
 LOG = logging.getLogger(__name__)
 
@@ -44,6 +46,34 @@ def db_path() -> Path:
     return xdg_data_home() / "bdl" / "danbooru-tags.csv"
 
 
+def _headers_for_site(provider_key: str) -> dict[str, str]:
+    from ..providers import E621_USER_AGENT, ZEROCHAN_USER_AGENT
+
+    if provider_key == "xbooru":
+        return dict(XBOORU_HEADERS)
+    if provider_key == "zerochan":
+        return {
+            "User-Agent": ZEROCHAN_USER_AGENT,
+            "Referer": "https://www.zerochan.net/",
+            "Accept": "*/*",
+        }
+    if provider_key in ("e621", "e926"):
+        return {"User-Agent": E621_USER_AGENT, "Accept": "application/json"}
+    return {"User-Agent": USER_AGENT, "Accept": "application/json, application/xml, text/plain, */*"}
+
+
+def open_tag_session(proxy: str = "", timeout: float = 15.0) -> tuple[aiohttp.ClientSession, DoHResolver]:
+    """Create an ``aiohttp.ClientSession`` backed by ``DoHResolver`` for tag lookups."""
+    resolver = DoHResolver(proxy=proxy or None)
+    connector = aiohttp.TCPConnector(limit=12, ttl_dns_cache=300, enable_cleanup_closed=True, resolver=resolver)
+    session = aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=timeout, connect=5, sock_read=10),
+        connector=connector,
+        proxy=proxy or None,
+    )
+    return session, resolver
+
+
 async def _download(path: Path, session: aiohttp.ClientSession) -> bool:
     """Download the CSV via aiohttp; True on success."""
     try:
@@ -52,8 +82,6 @@ async def _download(path: Path, session: aiohttp.ClientSession) -> bool:
                 LOG.warning("Tag database: HTTP %s", resp.status)
                 return False
 
-            # Buffer chunks on the event loop, flush to disk from a thread
-            # (aiohttp streams cannot be consumed in a worker).
             flush_at = 2 * 1024 * 1024
             buffer = bytearray()
             with open(path, "wb") as fh:
@@ -103,8 +131,12 @@ async def ensure_db(force: bool = False) -> Path | None:
     if force or not path.is_file() or stale:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(path.suffix + ".tmp")
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=DOWNLOAD_TIMEOUT)) as session:
+        session, resolver = open_tag_session(timeout=DOWNLOAD_TIMEOUT)
+        try:
             ok = await _download(tmp, session)
+        finally:
+            await session.close()
+            await resolver.close()
         if ok:
             tmp.replace(path)
         elif not path.is_file():
@@ -132,12 +164,12 @@ def _pickle_path(path: Path) -> Path:
     return path.with_suffix(".pkl")
 
 
-def _dump_data(path: Path) -> TagData | None:
-    """Parse the CSV and write the binary cache next to it; returns TagData."""
+def _dump_data(path: Path, key: tuple[int, int]) -> TagData | None:
+    """Parse the CSV and write ``(key, TagData)`` to the binary cache next to it."""
     data = parse_csv(path)
     try:
         with open(_pickle_path(path), "wb") as fh:
-            pickle.dump(data, fh, protocol=4)
+            pickle.dump((key, data), fh, protocol=4)
     except OSError:
         pass
     return data
@@ -146,13 +178,12 @@ def _dump_data(path: Path) -> TagData | None:
 async def _load_or_dump(path: Path) -> TagData | None:
     """Load from .pkl when the CSV is unchanged, otherwise parse and re-dump."""
     pkl = _pickle_path(path)
+    stat = path.stat()
+    key = (stat.st_mtime_ns, stat.st_size)
     try:
-        stat = path.stat()
-        key = (stat.st_mtime_ns, stat.st_size)
         if pkl.is_file():
             with open(pkl, "rb") as fh:
                 cached = pickle.load(fh)
-            # Migration: older caches stored a bare TagData.
             if isinstance(cached, tuple) and len(cached) == 2:
                 cached_key, data = cached
             else:
@@ -160,11 +191,8 @@ async def _load_or_dump(path: Path) -> TagData | None:
             if cached_key == key and isinstance(data, TagData):
                 return data
     except (OSError, EOFError, pickle.UnpicklingError, ValueError, AttributeError, ImportError):
-        # ImportError/AttributeError mean the cache was written by an older
-        # release whose module paths no longer exist; re-parsing is cheap
-        # compared to asking the user to clear it by hand.
         pass
-    return await asyncio.to_thread(_dump_data, path)
+    return await asyncio.to_thread(_dump_data, path, key)
 
 
 def db_hints(data: TagData, prefix: str, limit: int = 10) -> list[str]:
@@ -180,24 +208,18 @@ def db_hints(data: TagData, prefix: str, limit: int = 10) -> list[str]:
             seen[name] = 0
     if not seen:
         return []
-    # Popularity comes from counts[name]; missing entries rank last.
     count_index = {name: count for name, count in zip(data.names, data.counts, strict=True)}
     ranked = sorted(seen, key=lambda name: count_index.get(name, 0), reverse=True)
     return ranked[:limit]
 
 
 def db_popular(data: TagData, limit: int = 25) -> list[str]:
-    """Random sample weighted by popularity (post count).
-
-    Always returns exactly ``limit`` unique tags: a sample without replacement
-    drawn from the most popular candidates.
-    """
+    """Random sample weighted by popularity (post count)."""
     import random
 
     if not data.names:
         return []
     limit = min(limit, len(data.names))
-    # Descending by count, sampled from a wider pool than the limit.
     ordered = sorted(zip(data.names, data.counts, strict=True), key=lambda pair: pair[1], reverse=True)
     top = [name for name, _ in ordered]
     return random.sample(top, limit)
@@ -216,10 +238,13 @@ SITE_TAG_API: dict[str, str] = {
     "konachan": "https://konachan.com/tag.json?name={prefix}*&order=count&limit=25",
     "konachan.net": "https://konachan.net/tag.json?name={prefix}*&order=count&limit=25",
     "yandere": "https://yande.re/tag.json?name={prefix}*&order=count&limit=25",
-    # e621/e926
+    "sakugabooru": "https://www.sakugabooru.com/tag.json?name={prefix}*&order=count&limit=25",
+    # e621/e926 & danbooru
     "e621": "https://e621.net/tags.json?search[name_matches]={prefix}*&search[order]=count&limit=25",
     "e926": "https://e926.net/tags.json?search[name_matches]={prefix}*&search[order]=count&limit=25",
     "danbooru": "https://danbooru.donmai.us/tags.json?search[name_matches]={prefix}*&search[order]=count&limit=25",
+    # zerochan
+    "zerochan": "https://www.zerochan.net/suggest?q={prefix}&limit=25",
 }
 
 # Sources that need credentials from .env
@@ -227,7 +252,7 @@ _SITE_TAG_AUTH = frozenset({"rule34", "gelbooru"})
 
 
 def _parse_site_tags_xml(text: str) -> list[str]:
-    """Parse dapi XML (<tags><tag><name>...</name>...)."""
+    """Parse dapi XML (<tags><tag name="..."> or <tag><name>...</name>)."""
     import xml.etree.ElementTree as ET
 
     try:
@@ -236,9 +261,22 @@ def _parse_site_tags_xml(text: str) -> list[str]:
         return []
     names: list[str] = []
     for item in root.iter("tag"):
-        name = item.findtext("name")
+        name = item.get("name") or item.findtext("name")
         if name:
             names.append(name.strip().lower())
+    return names
+
+
+def _parse_zerochan_suggest(text: str) -> list[str]:
+    """Parse Zerochan's pipe-delimited suggest lines (``Name|Type|...``)."""
+    names: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        name = line.split("|", 1)[0].strip()
+        if name:
+            names.append(name)
     return names
 
 
@@ -251,13 +289,16 @@ def _parse_site_tags(payload: object) -> list[str]:
                 name = item.get("name") or item.get("tag") or item.get("tag_name")
                 if name:
                     names.append(str(name).strip().lower())
+            elif isinstance(item, str) and item.strip():
+                names.append(item.strip())
     elif isinstance(payload, dict):
-        # e621/e926: {"tags": [...]}
-        tags = payload.get("tags")
+        tags = payload.get("tags") or payload.get("suggestions")
         if isinstance(tags, list):
             for item in tags:
                 if isinstance(item, dict) and item.get("name"):
                     names.append(str(item["name"]).strip().lower())
+                elif isinstance(item, str) and item.strip():
+                    names.append(item.strip())
     return names
 
 
@@ -274,13 +315,15 @@ async def fetch_site_tags(
     url = SITE_TAG_API.get(provider_key)
     if not url:
         return []
-    url = url.format(prefix=quote_plus(prefix))
+    query_prefix = prefix.replace("_", " ") if provider_key == "zerochan" else prefix
+    url = url.format(prefix=quote_plus(query_prefix))
     if provider_key in _SITE_TAG_AUTH and creds:
         for key, value in creds.items():
             if value:
                 url += f"&{key}={quote_plus(value)}"
 
-    cache = CACHE_DIR / f"site-tags-{provider_key}-{prefix[:24]}.cache"
+    safe_prefix = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in prefix[:24])
+    cache = CACHE_DIR / f"site-tags-{provider_key}-{safe_prefix}.cache"
     now = time.time()
     if cache.is_file() and now - cache.stat().st_mtime < 24 * 3600:
         try:
@@ -289,20 +332,25 @@ async def fetch_site_tags(
         except (OSError, EOFError, pickle.UnpicklingError):
             pass
     try:
-        async with session.get(url, headers={"User-Agent": USER_AGENT}) as resp:
+        async with session.get(url, headers=_headers_for_site(provider_key)) as resp:
             if resp.status != 200:
                 LOG.warning("Native tags %s: HTTP %s", provider_key, resp.status)
                 return []
             text = await resp.text()
-        # dapi (gelbooru family) answers XML, the rest answer JSON.
-        if text.lstrip().startswith("<"):
-            names = sorted(set(_parse_site_tags_xml(text)))
-        else:
+        stripped = text.lstrip()
+        if stripped.startswith("<"):
+            names = list(dict.fromkeys(_parse_site_tags_xml(text)))
+        elif stripped.startswith(("{", "[")):
             payload = json.loads(text)
-            names = sorted(set(_parse_site_tags(payload)))
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        with open(cache, "wb") as fh:
-            await asyncio.to_thread(pickle.dump, names, fh, 4)
+            names = list(dict.fromkeys(_parse_site_tags(payload)))
+        elif provider_key == "zerochan":
+            names = list(dict.fromkeys(_parse_zerochan_suggest(text)))
+        else:
+            names = []
+        if names:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            with open(cache, "wb") as fh:
+                await asyncio.to_thread(pickle.dump, names, fh, 4)
         return names
     except (TimeoutError, aiohttp.ClientError, OSError, ValueError) as exc:
         LOG.warning("Native tags %s unavailable: %s", provider_key, exc)

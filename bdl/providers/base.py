@@ -188,15 +188,6 @@ class Provider:
             return QueryPlan(tags=tags)
 
         if self.kind == "moebooru":
-            # Moebooru sorts by score through a *tag* — ``order:score`` — and
-            # silently ignores an ``order=`` query argument (the same query
-            # returns unsorted posts with either). It has no usable ``date:>=``
-            # filter, so a rolling week just returns nothing; the honest top is
-            # over all time, and ``popular_endpoint`` covers the weekly case.
-            #
-            # That tag costs one of the six slots, and so does ``rating:``, so
-            # both are resolved locally: with them stripped the user never has
-            # to count tags against a limit they cannot see.
             plain, ratings = _drop_meta_tags(tags)
             if len(plain.split()) < MOEBOORU_MAX_TAGS:
                 return QueryPlan(
@@ -204,11 +195,6 @@ class Provider:
                     board_sorted=True,
                     rating_filter=ratings,
                 )
-            # A full house of plain tags: the six slots belong to the user, so
-            # the ranking happens here over the single page the board allows.
-            # Anything past the sixth tag is dropped rather than sent, because
-            # the board answers a seven-tag query with an error object instead
-            # of results — a partial search beats no search.
             words = plain.split()
             kept = words[:MOEBOORU_MAX_TAGS]
             return QueryPlan(
@@ -225,7 +211,19 @@ class Provider:
             return QueryPlan(tags=tags, sort_param="&s=fav", board_sorted=True)
 
         if self.kind == "danbooru":
-            return QueryPlan(tags=tags, sort_param="&search%5Border%5D=score", board_sorted=True)
+            # Danbooru /posts.json ranks via ``order:score`` inside ``tags=``.
+            tokens = tags.split()
+            has_order = any(tok.lower().startswith("order:") for tok in tokens)
+            ranked = tags if has_order else f"{tags} order:score".strip()
+            return QueryPlan(tags=ranked, board_sorted=True)
+
+        if self.key == "xbooru":
+            # Xbooru (Gelbooru 0.2) returns HTTP 404 on &sort=score:desc;
+            # sorting must be passed as the ``sort:score:desc`` meta-tag.
+            tokens = tags.split()
+            has_sort = any(tok.lower().startswith("sort:") for tok in tokens)
+            ranked = tags if has_sort else f"{tags} sort:score:desc".strip()
+            return QueryPlan(tags=ranked, board_sorted=True)
 
         return QueryPlan(tags=tags, sort_param="&sort=score:desc", board_sorted=True)
 
@@ -242,16 +240,32 @@ class Provider:
 
         if self.kind == "zerochan":
             # Zerochan puts the query in the *path*, not a parameter, and joins
-            # several tags with a comma — a space there is a 301 and an
-            # underscore is a 404, so ``a,b`` is the only form that searches.
-            query = ",".join(plan.tags.split())
-            base = f"{self.endpoint}/{quote(query, safe=',')}" if query else self.endpoint
+            # several tags with a comma. Multi-word tags such as ``Two Girls``
+            # arrive either comma-separated or joined with ``+`` so they are not
+            # split into two broken tags.
+            raw_tags = plan.tags.strip()
+            if "," in raw_tags:
+                parts = [part.strip().replace(" ", "+") for part in raw_tags.split(",") if part.strip()]
+                query = ",".join(parts)
+            else:
+                query = ",".join(raw_tags.split())
+            base = f"{self.endpoint}/{quote(query, safe=',+')}" if query else self.endpoint
             return f"{base}?json&p={max(page, 1)}&l={limit}{plan.sort_param}"
 
         if self.kind == "danbooru":
-            # Danbooru pages are 1-based and it spells the sort as a search
-            # parameter rather than a plain query argument.
-            return f"{self.endpoint}?tags={quote_plus(plan.tags)}&limit={limit}&page={max(page, 1)}{plan.sort_param}"
+            # Danbooru pages are 1-based; without login + api_key it enforces a
+            # strict 2-tag limit (a 3rd tag like order:score returns HTTP 422).
+            api_key = creds.get("api_key", "").strip()
+            login = creds.get("login", "").strip()
+            effective_tags = plan.tags
+            if not (api_key and login):
+                words = effective_tags.split()
+                if len(words) > 2:
+                    effective_tags = " ".join(words[:2])
+            url = f"{self.endpoint}?tags={quote_plus(effective_tags)}&limit={limit}&page={max(page, 1)}{plan.sort_param}"
+            if api_key and login:
+                url += f"&login={quote_plus(login)}&api_key={quote_plus(api_key)}"
+            return url
 
         offset = max(page - 1 + self.page_base, 0)
         url = f"{self.endpoint}&tags={quote_plus(plan.tags)}&{self.page_param}={offset}&limit={limit}{plan.sort_param}"
@@ -335,16 +349,19 @@ class Provider:
         )
 
     def _parse_legacy(self, item: dict[str, Any]) -> Post | None:
+        explicit = _absolute(self.base_url, item.get("file_url"))
         directory = item.get("directory")
         image = item.get("image")
-        if not directory or not image:
+        file_url = explicit or (
+            f"{self.base_url.rstrip('/')}/images/{directory}/{image}" if directory and image else None
+        )
+        if not file_url:
             return None
-        file_url = f"{self.base_url.rstrip('/')}/images/{directory}/{image}"
         return Post(
             id=str(item.get("id", "") or file_url),
             source=self.key,
             file_url=file_url,
-            preview_url=None,
+            preview_url=_absolute(self.base_url, item.get("preview_url")),
             tags=tuple(str(item.get("tags") or "").split()),
             rating=(str(item.get("rating") or "") or None),
             width=_to_int(item.get("width")),
@@ -371,15 +388,7 @@ class Provider:
         )
 
     def _parse_zerochan(self, raw: list[Any]) -> list[Post]:
-        """Zerochan, whose listing never says what the file is called.
-
-        The listing endpoint reports only ``id``/``width``/``height``/``tags``
-        — there is no ``file_url`` and no extension — so the media URL is
-        assembled against the static host and every plausible extension is
-        offered as a fallback for the downloader to walk. The detail endpoint
-        (``/<id>?json``) does carry a ``full`` field, but fetching it would cost
-        one request per post, which is not a trade this client wants to make.
-        """
+        """Zerochan, whose listing never says what the file is called."""
         posts: list[Post] = []
         for item in raw:
             if not isinstance(item, dict):
@@ -387,8 +396,6 @@ class Provider:
             post_id = str(item.get("id") or "")
             if not post_id:
                 continue
-            # `primary` (detail endpoint) and `tag` (listing) are the same
-            # value under two names: the picture's headline tag.
             primary = str(item.get("primary") or item.get("tag") or "").strip()
             tags = item.get("tags")
             tag_values = tuple(str(tag).strip() for tag in tags if str(tag).strip()) if isinstance(tags, list) else ()
@@ -399,11 +406,7 @@ class Provider:
             candidates: list[str] = []
             if explicit:
                 candidates.append(explicit)
-            # Gallery-dl's naming, which the static host accepts verbatim and
-            # which does not depend on the headline tag being spelled right.
             candidates.extend(f"{_ZEROCHAN_STATIC}/.full.{post_id}.{ext}" for ext in ZEROCHAN_EXTENSIONS)
-            # An old detail-style answer spells the tag out; keep it as a last
-            # resort for the rare post whose id-only name is not served.
             if primary:
                 slug = primary.replace(" ", ".")
                 candidates.extend(f"{_ZEROCHAN_STATIC}/{slug}.full.{post_id}.{ext}" for ext in ZEROCHAN_EXTENSIONS)
@@ -416,7 +419,6 @@ class Provider:
                     file_url=deduped[0],
                     preview_url=_absolute(self.base_url, item.get("thumbnail") or item.get("medium")),
                     tags=tag_values,
-                    # Zerochan has no rating scale at all; the site is SFW.
                     rating="safe",
                     width=_to_int(item.get("width")),
                     height=_to_int(item.get("height")),
@@ -439,7 +441,6 @@ class Provider:
                 if isinstance(variant, dict) and variant.get("type") == "original":
                     file_url = _absolute(self.base_url, variant.get("url"))
                     break
-        # A banned or still-processing post has no media at all.
         if not file_url:
             return None
 
