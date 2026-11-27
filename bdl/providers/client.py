@@ -284,7 +284,7 @@ class ProviderClient:
                     target = _redirect_target(target, location)
                     LOG.debug("%s: redirect to %s", provider.key, target)
                     continue
-                if response.status == 403 and provider.key == "xbooru":
+                if response.status == 403:
                     cffi = await _curl_cffi_get(target, headers, self._settings.proxy or None)
                     if cffi is not None:
                         c_status, c_text, c_headers = cffi

@@ -8,6 +8,8 @@ import contextlib
 import json as jsonlib
 import logging
 import os
+import shutil
+import subprocess
 import sys
 import time
 from collections.abc import Sequence
@@ -215,6 +217,11 @@ def _add_batch_args(parser: argparse.ArgumentParser) -> None:
         help="download media directly, bypassing the proxy (now the default)",
     )
     parser.add_argument("--no-notify", action="store_true", help="do not send desktop notifications")
+    parser.add_argument(
+        "--sync-wallctl",
+        action="store_true",
+        help="run 'wallctl sync' after finishing the batch",
+    )
 
 
 def _prog_name() -> str:
@@ -780,6 +787,22 @@ async def cmd_search(args: argparse.Namespace) -> int:
     return 0
 
 
+def _maybe_sync_wallctl(args: argparse.Namespace) -> None:
+    if not getattr(args, "sync_wallctl", False):
+        return
+    wallctl_bin = shutil.which("wallctl")
+    if wallctl_bin is None:
+        LOG.warning("wallctl binary not found in PATH; skipping --sync-wallctl")
+        return
+    LOG.info("Running wallctl sync...")
+    try:
+        result = subprocess.run([wallctl_bin, "sync"], check=False)
+        if result.returncode != 0:
+            LOG.warning("wallctl sync exited with code %d", result.returncode)
+    except OSError as exc:
+        LOG.warning("Failed to run wallctl sync: %s", exc)
+
+
 async def cmd_dl(args: argparse.Namespace) -> int:
     db = Database(args.db or default_db_path())
     await db.open()
@@ -790,6 +813,7 @@ async def cmd_dl(args: argparse.Namespace) -> int:
 
     _print_summary(all_stats)
     _print_failed_providers(failed_providers)
+    _maybe_sync_wallctl(args)
     if all_stats and not args.no_notify:
         await notify("bdl: batch finished", _notify_body(all_stats))
     return 1 if all_sources_failed and not all_stats else 0
@@ -806,6 +830,7 @@ async def cmd_sync(args: argparse.Namespace) -> int:
 
         _print_summary(all_stats)
         _print_failed_providers(failed_providers)
+        _maybe_sync_wallctl(args)
         if all_stats and not args.no_notify:
             await notify("bdl: sync", _notify_body(all_stats))
         if args.once:

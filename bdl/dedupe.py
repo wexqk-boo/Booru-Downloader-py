@@ -9,10 +9,11 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
+import os
 from collections import defaultdict
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -110,21 +111,37 @@ def scan_library(
 
     marked_duplicate: set[Path] = set()
 
+    workers = min(8, os.cpu_count() or 4)
+
     # 1. Точные дубликаты (одинаковый размер + sha256)
     size_candidates = [paths for paths in by_size.values() if len(paths) >= 2]
-    total_sha = sum(len(p) for p in size_candidates)
-    done_sha = 0
-    if on_progress and total_sha:
-        on_progress("Проверка SHA-256…", 0, total_sha)
+    all_sha_paths = [p for group in size_candidates for p in group]
+    total_sha = len(all_sha_paths)
+    sha_map: dict[Path, str] = {}
+    if total_sha:
+        if on_progress:
+            on_progress("Проверка SHA-256…", 0, total_sha)
+
+        def _safe_sha(p: Path) -> tuple[Path, str | None]:
+            try:
+                return p, _sha256(p)
+            except OSError:
+                return p, None
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for done_sha, (path, digest) in enumerate(pool.map(_safe_sha, all_sha_paths), start=1):
+                if digest is not None:
+                    sha_map[path] = digest
+                if on_progress:
+                    on_progress("Проверка SHA-256…", done_sha, total_sha)
+
     for same_size in size_candidates:
         size = same_size[0].stat().st_size
         by_hash: dict[str, list[Path]] = defaultdict(list)
         for path in same_size:
-            with contextlib.suppress(OSError):
-                by_hash[_sha256(path)].append(path)
-            done_sha += 1
-            if on_progress:
-                on_progress("Проверка SHA-256…", done_sha, total_sha)
+            digest = sha_map.get(path)
+            if digest is not None:
+                by_hash[digest].append(path)
         for group_paths in by_hash.values():
             if len(group_paths) < 2:
                 continue
@@ -140,15 +157,25 @@ def scan_library(
     # 2. Визуальные дубликаты (pHash для оставшихся изображений)
     image_candidates = [p for p in files if p not in marked_duplicate and p.suffix.lower() in _IMAGE_EXTS]
     hashed: list[tuple[Path, int, str]] = []
-    if on_progress and image_candidates:
-        on_progress("Расчёт pHash…", 0, len(image_candidates))
-    for idx, path in enumerate(image_candidates, start=1):
-        ph = phash_of_file(path)
-        if ph is not None:
-            with contextlib.suppress(OSError):
-                hashed.append((path, path.stat().st_size, ph))
+    if image_candidates:
         if on_progress:
-            on_progress("Расчёт pHash…", idx, len(image_candidates))
+            on_progress("Расчёт pHash…", 0, len(image_candidates))
+
+        def _safe_phash(p: Path) -> tuple[Path, int, str] | None:
+            ph = phash_of_file(p)
+            if ph is None:
+                return None
+            try:
+                return p, p.stat().st_size, ph
+            except OSError:
+                return None
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for idx, item in enumerate(pool.map(_safe_phash, image_candidates), start=1):
+                if item is not None:
+                    hashed.append(item)
+                if on_progress:
+                    on_progress("Расчёт pHash…", idx, len(image_candidates))
 
     # Сортируем от самых крупных к мелким: крупный файл становится keeper'ом
     hashed.sort(key=lambda item: (-item[1], str(item[0])))

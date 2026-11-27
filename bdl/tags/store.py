@@ -12,7 +12,7 @@ import asyncio
 import csv
 import json
 import logging
-import pickle
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -160,37 +160,53 @@ async def load_db(refresh: bool = False) -> TagData | None:
     return data
 
 
-def _pickle_path(path: Path) -> Path:
-    return path.with_suffix(".pkl")
+def _json_cache_path(path: Path) -> Path:
+    return path.with_suffix(".json")
 
 
 def _dump_data(path: Path, key: tuple[int, int]) -> TagData | None:
-    """Parse the CSV and write ``(key, TagData)`` to the binary cache next to it."""
+    """Parse the CSV and write ``(key, TagData)`` to a JSON cache next to it."""
     data = parse_csv(path)
+    cache_file = _json_cache_path(path)
+    tmp = cache_file.with_suffix(".json.tmp")
+    payload = {
+        "key": list(key),
+        "names": data.names,
+        "counts": data.counts,
+        "aliases": data.aliases,
+    }
     try:
-        with open(_pickle_path(path), "wb") as fh:
-            pickle.dump((key, data), fh, protocol=4)
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, cache_file)
     except OSError:
-        pass
+        tmp.unlink(missing_ok=True)
+    # Remove legacy pickle cache if present.
+    path.with_suffix(".pkl").unlink(missing_ok=True)
     return data
 
 
 async def _load_or_dump(path: Path) -> TagData | None:
-    """Load from .pkl when the CSV is unchanged, otherwise parse and re-dump."""
-    pkl = _pickle_path(path)
+    """Load from JSON cache when the CSV is unchanged, otherwise parse and re-dump."""
+    cache_file = _json_cache_path(path)
     stat = path.stat()
     key = (stat.st_mtime_ns, stat.st_size)
     try:
-        if pkl.is_file():
-            with open(pkl, "rb") as fh:
-                cached = pickle.load(fh)
-            if isinstance(cached, tuple) and len(cached) == 2:
-                cached_key, data = cached
-            else:
-                cached_key, data = None, cached
-            if cached_key == key and isinstance(data, TagData):
-                return data
-    except (OSError, EOFError, pickle.UnpicklingError, ValueError, AttributeError, ImportError):
+        if cache_file.is_file():
+            raw = await asyncio.to_thread(cache_file.read_text, "utf-8")
+            cached = json.loads(raw)
+            if (
+                isinstance(cached, dict)
+                and cached.get("key") == list(key)
+                and isinstance(cached.get("names"), list)
+                and isinstance(cached.get("counts"), list)
+                and isinstance(cached.get("aliases"), dict)
+            ):
+                return TagData(
+                    names=cached["names"],
+                    counts=cached["counts"],
+                    aliases=cached["aliases"],
+                )
+    except (OSError, ValueError, TypeError):
         pass
     return await asyncio.to_thread(_dump_data, path, key)
 
@@ -323,13 +339,16 @@ async def fetch_site_tags(
                 url += f"&{key}={quote_plus(value)}"
 
     safe_prefix = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in prefix[:24])
-    cache = CACHE_DIR / f"site-tags-{provider_key}-{safe_prefix}.cache"
+    cache = CACHE_DIR / f"site-tags-{provider_key}-{safe_prefix}.json"
+    legacy_cache = CACHE_DIR / f"site-tags-{provider_key}-{safe_prefix}.cache"
     now = time.time()
     if cache.is_file() and now - cache.stat().st_mtime < 24 * 3600:
         try:
-            with open(cache, "rb") as fh:
-                return await asyncio.to_thread(pickle.load, fh)
-        except (OSError, EOFError, pickle.UnpicklingError):
+            raw = await asyncio.to_thread(cache.read_text, "utf-8")
+            cached = json.loads(raw)
+            if isinstance(cached, list):
+                return [str(x) for x in cached]
+        except (OSError, ValueError):
             pass
     try:
         async with session.get(url, headers=_headers_for_site(provider_key)) as resp:
@@ -349,8 +368,8 @@ async def fetch_site_tags(
             names = []
         if names:
             CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            with open(cache, "wb") as fh:
-                await asyncio.to_thread(pickle.dump, names, fh, 4)
+            await asyncio.to_thread(cache.write_text, json.dumps(names, ensure_ascii=False), "utf-8")
+            legacy_cache.unlink(missing_ok=True)
         return names
     except (TimeoutError, aiohttp.ClientError, OSError, ValueError) as exc:
         LOG.warning("Native tags %s unavailable: %s", provider_key, exc)
