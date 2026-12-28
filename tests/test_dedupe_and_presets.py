@@ -33,6 +33,14 @@ def test_dedupe_exact_and_perceptual(tmp_path):
     img1.save(f1, format="PNG")
     f2.write_bytes(f1.read_bytes())
 
+    # Actual sidecar layout: <parent>/json/<filename>.json
+    json_dir = tmp_path / "json"
+    json_dir.mkdir(exist_ok=True)
+    sidecar_a = json_dir / "a.png.json"
+    sidecar_b = json_dir / "b.png.json"
+    sidecar_a.write_text("{}", encoding="utf-8")
+    sidecar_b.write_text("{}", encoding="utf-8")
+
     f3 = tmp_path / "other.png"
     img3 = Image.new("RGB", (64, 64), color=(10, 220, 10))
     for x in range(64):
@@ -49,6 +57,8 @@ def test_dedupe_exact_and_perceptual(tmp_path):
     dedupe.apply_dedupe(report, delete=True)
     assert len(report.deleted) == 1
     assert f1.exists() != f2.exists()
+    assert sidecar_a.exists() == f1.exists()
+    assert sidecar_b.exists() == f2.exists()
     assert f3.exists()
 
 
@@ -93,7 +103,13 @@ def test_presets_crud(tmp_path, monkeypatch):
     assert "miku_wp" in loaded
     defaults = presets.preset_to_defaults(loaded["miku_wp"])
     assert defaults["aspect"] == (1.5, 1.8)
+    assert defaults["geometry"] == "wallpapers"
     assert defaults["limit"] == 30
+
+    custom_defaults = presets.preset_to_defaults({"aspect": [0.75, 1.25]})
+    assert custom_defaults["geometry"] == "custom"
+    assert custom_defaults["aspect_text"] == "0.75:1.25"
+    assert presets.preset_to_defaults({"aspect": None})["geometry"] == "none"
 
     assert presets.delete_preset("miku_wp") is True
     assert presets.delete_preset("miku_wp") is False

@@ -153,3 +153,43 @@ async def test_a_later_success_clears_the_cooldown(monkeypatch) -> None:
 def test_the_cooldown_is_bounded() -> None:
     """The window is a handful of minutes, not the rest of the session."""
     assert 30 <= COOLDOWN <= 600
+
+
+@pytest.mark.asyncio
+async def test_ip_literals_and_localhost_bypass_doh(monkeypatch) -> None:
+    resolver = DoHResolver()
+    called = False
+
+    async def fail_query(_host: str) -> list[str]:
+        nonlocal called
+        called = True
+        raise AssertionError("DoH must not be queried for IP literals or localhost")
+
+    async def fake_system(host: str) -> list[str]:
+        assert host == "localhost"
+        return ["127.0.0.1"]
+
+    monkeypatch.setattr(resolver, "_query", fail_query)
+    monkeypatch.setattr(resolver, "_system", staticmethod(fake_system))
+
+    v4 = await resolver.resolve("127.0.0.1", 10809)
+    v6 = await resolver.resolve("::1", 10809)
+    local = await resolver.resolve("localhost", 10809)
+
+    assert not called
+    assert v4[0]["host"] == "127.0.0.1"
+    assert v6[0]["host"] == "::1"
+    assert local[0]["host"] == "127.0.0.1"
+    await resolver.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_get_session_creates_single_session() -> None:
+    import asyncio
+
+    resolver = DoHResolver()
+    try:
+        sessions = await asyncio.gather(*(resolver._get_session() for _ in range(6)))
+        assert len({id(s) for s in sessions}) == 1
+    finally:
+        await resolver.close()

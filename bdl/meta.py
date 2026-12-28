@@ -9,6 +9,7 @@ import unicodedata
 from pathlib import Path
 from urllib.parse import urlparse
 
+from .config import atomic_write_text
 from .models import Post
 
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -78,6 +79,8 @@ def write_sidecar(json_path: Path, post: Post, downloaded_at: float, sha256: str
     }
     if sha256:
         data["sha256"] = sha256
-    tmp = json_path.with_suffix(json_path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, json_path)
+    atomic_write_text(
+        json_path,
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+        prefix=".sidecar-",
+    )

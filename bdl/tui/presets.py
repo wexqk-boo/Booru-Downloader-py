@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 from pathlib import Path
 from typing import Any
 
-from ..config import xdg_config_home
+from ..config import atomic_write_text, xdg_config_home
+from ..filters import AVATAR_ASPECT, WALLPAPER_ASPECT
 
 
 def default_presets_path() -> Path:
@@ -29,19 +28,8 @@ def load_presets(path: Path | str | None = None) -> dict[str, dict[str, Any]]:
 
 
 def _write_presets(presets: dict[str, dict[str, Any]], file_path: Path) -> Path:
-    file_path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(presets, ensure_ascii=False, indent=2) + "\n"
-    handle, tmp_name = tempfile.mkstemp(dir=str(file_path.parent), prefix=".presets-", suffix=".tmp")
-    try:
-        with os.fdopen(handle, "w", encoding="utf-8") as stream:
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(tmp_name, file_path)
-    except BaseException:
-        Path(tmp_name).unlink(missing_ok=True)
-        raise
-    return file_path
+    return atomic_write_text(file_path, text, prefix=".presets-")
 
 
 def save_preset(name: str, answers: dict[str, Any], path: Path | str | None = None) -> Path:
@@ -79,7 +67,16 @@ def preset_to_defaults(raw: dict[str, Any]) -> dict[str, Any]:
     data = dict(raw)
     aspect = data.get("aspect")
     if isinstance(aspect, list) and len(aspect) == 2:
-        data["aspect"] = (float(aspect[0]), float(aspect[1]))
+        low, high = float(aspect[0]), float(aspect[1])
+        data["aspect"] = (low, high)
+        if (low, high) == WALLPAPER_ASPECT:
+            data["geometry"] = "wallpapers"
+        elif (low, high) == AVATAR_ASPECT:
+            data["geometry"] = "avatars"
+        else:
+            data["geometry"] = "custom"
+            data["aspect_text"] = f"{low:g}:{high:g}"
     else:
         data["aspect"] = None
+        data["geometry"] = "none"
     return data

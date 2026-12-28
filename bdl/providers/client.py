@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -15,8 +16,8 @@ import aiohttp
 from .. import USER_AGENT, XBOORU_HEADERS
 from ..media import NSFW_RATINGS, SAFE_RATINGS, SUGGESTIVE_RATINGS
 from ..models import Post
-from ..net.doh import DoHResolver
-from .base import MOEBOORU_MAX_TAGS, Provider, ProviderError, QueryPlan
+from ..net.doh import DoHResolver, build_connector
+from .base import MOEBOORU_MAX_TAGS, Provider, ProviderError, QueryPlan, redact_url
 
 LOG = logging.getLogger(__name__)
 
@@ -53,9 +54,13 @@ async def _curl_cffi_get(url: str, headers: dict[str, str], proxy: str | None) -
     except ImportError:
         return None
     proxies = {"http": proxy, "https": proxy} if proxy else None
-    async with AsyncSession(impersonate="chrome", timeout=25) as session:
-        resp = await session.get(url, headers=headers, proxies=proxies, allow_redirects=False)
-        return int(resp.status_code), str(resp.text), dict(resp.headers)
+    try:
+        async with AsyncSession(impersonate="chrome", timeout=25) as session:
+            resp = await session.get(url, headers=headers, proxies=proxies, allow_redirects=False)
+            return int(resp.status_code), str(resp.text), dict(resp.headers)
+    except Exception as exc:
+        LOG.debug("curl_cffi fallback failed for %s: %s", redact_url(url), exc)
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,22 +86,28 @@ class ProviderClient:
             return
         # Hard timeouts everywhere so no socket can hang forever.
         timeout = aiohttp.ClientTimeout(total=25, connect=5, sock_read=20)
-        connector = aiohttp.TCPConnector(
-            limit=24, ttl_dns_cache=300, enable_cleanup_closed=True, resolver=self._resolver
-        )
+        connector, session_proxy = build_connector(self._settings.proxy or None, self._resolver, limit=24)
         self._session = aiohttp.ClientSession(
             timeout=timeout,
             connector=connector,
             headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
-            proxy=self._settings.proxy or None,
+            proxy=session_proxy,
         )
 
     @staticmethod
-    def _headers_for(provider: Provider) -> dict[str, str]:
+    def _headers_for(provider: Provider, settings: Any = None) -> dict[str, str]:
         """Per-board request headers."""
         if provider.key == "xbooru":
             return dict(XBOORU_HEADERS)
-        return provider.request_headers()
+        headers = provider.request_headers()
+        if provider.key == "zerochan" and settings is not None:
+            from . import zerochan_user_agent
+
+            creds = settings.credentials_for("zerochan") if hasattr(settings, "credentials_for") else {}
+            username = (creds or {}).get("login", "").strip()
+            if username:
+                headers["User-Agent"] = zerochan_user_agent(username)
+        return headers
 
     async def close(self) -> None:
         if self._session is not None and not self._session.closed:
@@ -159,18 +170,19 @@ class ProviderClient:
             return cached
 
         creds = self._settings.credentials_for(provider_key)
-        plan = provider.query_plan(tags, order)
+        plan = provider.query_plan(tags, order, creds)
+        clamped_limit = min(max(limit, 1), provider.max_posts_per_page)
         if plan.dropped_tags:
             LOG.warning(
-                "%s: %d tag(s) left out — the board rejects a query with more than %d tags",
+                "%s: %d tag(s) moved to local filter — board limit is %d tags",
                 provider.key,
                 plan.dropped_tags,
-                MOEBOORU_MAX_TAGS,
+                provider.effective_max_tags(creds) or MOEBOORU_MAX_TAGS,
             )
         if plan.single_page:
             page = 1
 
-        url = provider.build_url(tags, page, limit, creds, order)
+        url = provider.build_url(tags, page, clamped_limit, creds, order)
         use_popular = (
             page == 1
             and order == "top"
@@ -178,21 +190,41 @@ class ProviderClient:
             and provider.kind == "moebooru"
             and bool(provider.popular_endpoint)
         )
+        danbooru_fell_back = False
         if use_popular:
             url = provider.popular_url(creds)
-        payload = await self._fetch_json(url, provider)
+            try:
+                payload = await self._fetch_json(url, provider)
+            except ProviderError:
+                LOG.info("%s: weekly listing unavailable; falling back to score search", provider.key)
+                payload = []
+        else:
+            try:
+                payload = await self._fetch_json(url, provider)
+            except ProviderError as exc:
+                if provider.kind == "danbooru" and order == "top":
+                    LOG.warning("%s: top query failed (%s); falling back to latest + local score sort", provider.key, exc)
+                    fallback_url = provider.build_url(tags, page, clamped_limit, creds, "")
+                    payload = await self._fetch_json(fallback_url, provider)
+                    danbooru_fell_back = True
+                else:
+                    raise
         raw_items = provider.raw_items(payload)
         posts = tuple(provider.parse(payload))
         if plan.rating_filter:
             posts = tuple(post for post in posts if _rating_allowed(post.rating, plan.rating_filter))
+        if plan.extra_tag_filter:
+            posts = tuple(post for post in posts if _matches_extra_tags(post, plan.extra_tag_filter))
         if not posts and order == "top" and page == 1:
-            posts = await self._top_fallback(provider, plan, creds, from_popular=use_popular, limit=limit)
-        if plan.client_sort == "score":
+            posts = await self._top_fallback(provider, plan, creds, from_popular=use_popular, limit=clamped_limit)
+            if plan.client_sort != "score" and posts:
+                posts = tuple(sorted(posts, key=_score_key))
+        if plan.client_sort == "score" or danbooru_fell_back:
             posts = tuple(sorted(posts, key=_score_key))
         result = ProviderResult(
             provider=provider_key,
             posts=posts,
-            exhausted=plan.single_page or len(raw_items) < limit,
+            exhausted=plan.single_page or len(raw_items) < clamped_limit,
         )
         self._cache_put(cache_key, result)
         return result
@@ -214,22 +246,39 @@ class ProviderClient:
                     provider.build_url(plan.tags, 1, max(limit, 1), creds, "top"), provider
                 )
             except ProviderError:
-                return ()
+                try:
+                    payload = await self._fetch_json(
+                        provider.build_url(plan.tags, 1, max(limit, 1), creds, ""), provider
+                    )
+                except ProviderError:
+                    return ()
         else:
-            if not provider.popular_endpoint:
-                return ()
-            LOG.info(
-                "%s: no post carries %s; falling back to the board's weekly listing",
-                provider.key,
-                plan.tags or "the query",
-            )
-            try:
-                payload = await self._fetch_json(provider.popular_url(creds), provider)
-            except ProviderError:
-                return ()
+            if plan.tags.strip():
+                # Never fall back to an unrelated weekly listing when the user
+                # asked for specific tags — only retry those same tags without order:score.
+                plain_tags = " ".join(t for t in plan.tags.split() if not t.lower().startswith("order:"))
+                if not plain_tags or plain_tags == plan.tags.strip():
+                    return ()
+                try:
+                    payload = await self._fetch_json(
+                        provider.build_url(plain_tags, 1, max(limit, 1), creds, ""), provider
+                    )
+                except ProviderError:
+                    return ()
+            elif provider.popular_endpoint:
+                LOG.info("%s: falling back to the board's weekly listing", provider.key)
+                try:
+                    payload = await self._fetch_json(provider.popular_url(creds), provider)
+                except ProviderError:
+                    payload = []
+            else:
+                payload = []
+
         posts = tuple(provider.parse(payload))
         if plan.rating_filter:
             posts = tuple(post for post in posts if _rating_allowed(post.rating, plan.rating_filter))
+        if plan.extra_tag_filter:
+            posts = tuple(post for post in posts if _matches_extra_tags(post, plan.extra_tag_filter))
         return posts
 
     async def _fetch_json(self, url: str, provider: Provider) -> object:
@@ -273,7 +322,7 @@ class ProviderClient:
     async def _read(self, url: str, provider: Provider) -> str:
         """GET one URL, following redirects by hand and keeping the query."""
         assert self._session is not None
-        headers = self._headers_for(provider)
+        headers = self._headers_for(provider, self._settings)
         target = url
         for _ in range(MAX_REDIRECTS):
             async with self._session.get(target, headers=headers, allow_redirects=False) as response:
@@ -282,19 +331,20 @@ class ProviderClient:
                     if not location:
                         raise ProviderError(f"{provider.title}: HTTP {response.status} without a Location header")
                     target = _redirect_target(target, location)
-                    LOG.debug("%s: redirect to %s", provider.key, target)
+                    LOG.debug("%s: redirect to %s", provider.key, redact_url(target))
                     continue
                 if response.status == 403:
                     cffi = await _curl_cffi_get(target, headers, self._settings.proxy or None)
                     if cffi is not None:
                         c_status, c_text, c_headers = cffi
-                        if c_status in REDIRECT_STATUSES and c_headers.get("location"):
-                            target = _redirect_target(target, c_headers["location"])
+                        c_location = next((v for k, v in c_headers.items() if k.lower() == "location"), None)
+                        if c_status in REDIRECT_STATUSES and c_location:
+                            target = _redirect_target(target, c_location)
                             continue
                         if c_status < 400 or c_status in provider.extra_ok_statuses:
                             return c_text
                 return await _response_text(response, provider)
-        raise ProviderError(f"{provider.title}: too many redirects (last: {target})")
+        raise ProviderError(f"{provider.title}: too many redirects (last: {redact_url(target)})")
 
 
 class _RetryableError(RuntimeError):
@@ -309,6 +359,31 @@ class _ThrottledError(RuntimeError):
         self.pause = pause
 
 
+_HTML_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _clean_error_detail(raw_body: str) -> str:
+    """Turn a raw API/HTML error body into a clean single-line summary."""
+    stripped = raw_body.strip()
+    if not stripped:
+        return ""
+    parsed = _loads_lenient(stripped)
+    if isinstance(parsed, dict):
+        msg = str(parsed.get("message") or parsed.get("reason") or parsed.get("error") or "").strip()
+        if msg:
+            return re.sub(r"\s+", " ", msg)[:200]
+    if stripped.startswith("<"):
+        match = _HTML_TITLE_RE.search(stripped)
+        if match:
+            title = re.sub(r"\s+", " ", match.group(1)).strip()
+            if title:
+                return title[:120]
+        plain = re.sub(r"\s+", " ", _HTML_TAG_RE.sub(" ", stripped)).strip()
+        return plain[:120]
+    return re.sub(r"\s+", " ", stripped)[:200]
+
+
 async def _response_text(response: aiohttp.ClientResponse, provider: Provider) -> str:
     """Body of an accepted response, or the error the board's status implies."""
     status = response.status
@@ -316,11 +391,20 @@ async def _response_text(response: aiohttp.ClientResponse, provider: Provider) -
         raise _ThrottledError(_retry_after(response.headers.get("Retry-After")))
     if status in provider.extra_ok_statuses or status < 400:
         return await response.text()
+    detail = ""
+    try:
+        raw_body = await response.text()
+        detail = _clean_error_detail(raw_body)
+        if detail:
+            LOG.warning("%s: HTTP %d — %s", provider.key, status, detail)
+    except Exception:
+        pass
     if status >= 500:
-        raise _RetryableError(f"HTTP {status}")
+        raise _RetryableError(f"HTTP {status}: {detail}" if detail else f"HTTP {status}")
     if status in (401, 403):
         raise ProviderError(_denied_message(provider, status))
-    raise ProviderError(_status_message(provider, status))
+    msg = _status_message(provider, status)
+    raise ProviderError(f"{msg} ({detail})" if detail else msg)
 
 
 def _redirect_target(current: str, location: str) -> str:
@@ -368,6 +452,24 @@ def _score_key(post: Post) -> tuple[int, str]:
     return (-(post.score or 0), post.uid)
 
 
+def _matches_extra_tags(post: Post, extra_tags: tuple[str, ...]) -> bool:
+    """Enforce tags that had to be trimmed from the server query."""
+    post_tags = {t.strip().lower().replace(" ", "_").replace("+", "_") for t in post.tags if t}
+    for raw in extra_tags:
+        tok = raw.strip().lower()
+        if not tok or ":" in tok:
+            continue
+        if tok.startswith("-"):
+            needle = tok[1:].replace(" ", "_").replace("+", "_")
+            if needle and needle in post_tags:
+                return False
+        else:
+            needle = tok.replace(" ", "_").replace("+", "_")
+            if needle and needle not in post_tags:
+                return False
+    return True
+
+
 def _rating_allowed(rating: str | None, wanted: frozenset[str]) -> bool:
     """Whether a post matches a ``rating:`` filter the query could not carry."""
     if rating is None:
@@ -383,20 +485,27 @@ def _rating_allowed(rating: str | None, wanted: frozenset[str]) -> bool:
     return False
 
 
+def _cred_prefix(provider: Provider) -> str:
+    from . import CREDENTIAL_PREFIXES
+
+    return CREDENTIAL_PREFIXES.get(provider.key, provider.key.upper())
+
+
 def _status_message(provider: Provider, status: int) -> str:
     """Explain a 4xx without pretending every board wants a key."""
     needs_key = provider.key_required or provider.auth_style in ("user_id", "login")
+    prefix = _cred_prefix(provider)
     if status == 404:
         if needs_key:
             return (
                 f"{provider.title}: HTTP 404. The board has no such page — check the tags, "
-                f"and {provider.key.upper()}_API_KEY if this search needs credentials."
+                f"and {prefix}_API_KEY if this search needs credentials."
             )
         return f"{provider.title}: HTTP 404. The board has no such page — check the tags."
     if needs_key:
         return (
             f"{provider.title}: request failed with HTTP {status} "
-            f"(credentials rejected or the query is invalid). Check {provider.key.upper()}_API_KEY in .env."
+            f"(credentials rejected or the query is invalid). Check {prefix}_API_KEY in .env."
         )
     return (
         f"{provider.title}: request failed with HTTP {status} — the tags are likely invalid, "
@@ -407,7 +516,7 @@ def _status_message(provider: Provider, status: int) -> str:
 def _denied_message(provider: Provider, status: int) -> str:
     """Explain a 401/403 honestly, instead of blaming a missing API key."""
     if provider.key_required or provider.auth_style in ("user_id", "login"):
-        return f"{provider.title}: authorization required (HTTP {status}). Add {provider.key.upper()}_API_KEY to .env."
+        return f"{provider.title}: authorization required (HTTP {status}). Add {_cred_prefix(provider)}_API_KEY to .env."
     if provider.key == "xbooru":
         return (
             f"{provider.title}: request rejected (HTTP {status}) by Cloudflare's bot filter. "

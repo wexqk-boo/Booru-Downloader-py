@@ -228,3 +228,28 @@ def test_geometry_descriptions() -> None:
     assert wizard._describe_geometry(WALLPAPER_ASPECT) == t("tui.geometry_wallpapers")
     assert wizard._describe_geometry(AVATAR_ASPECT) == t("tui.geometry_avatars")
     assert wizard._describe_geometry((0.7, 0.9)) == "0.7–0.9"
+
+
+@pytest.mark.parametrize("cancel_prompt", [t("tui.category"), t("tui.geometry"), t("tui.preset_select")])
+def test_wizard_cancels_cleanly_on_none(
+    scripted: None,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel_prompt: str,
+) -> None:
+    from bdl.tui import presets
+
+    if cancel_prompt == t("tui.preset_select"):
+        presets.save_preset("saved", {"sources": ["safebooru"], "tags": "cat", "limit": 10})
+
+    class _CancellingQuestion(_FakeQuestion):
+        async def ask_async(self) -> Any:
+            if self.message == cancel_prompt:
+                return None
+            return await super().ask_async()
+
+    module = sys.modules["questionary"]
+    for kind in ("checkbox", "text", "select", "confirm"):
+        module.__dict__[kind] = lambda message, _kind=kind, **kwargs: _CancellingQuestion(_kind, message, **kwargs)
+
+    answers = asyncio.run(wizard.run_wizard(offer_presets=True))
+    assert answers is None

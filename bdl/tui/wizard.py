@@ -69,6 +69,10 @@ DEFAULT_OPTIONS: dict[str, bool] = {
     "notify": True,
 }
 
+#: Sentinel returned when the user cancels a prompt where ``None`` is also a
+#: valid answer (e.g. "All ratings", "No aspect filter", "New search").
+_CANCELLED = object()
+
 #: How many blacklist entries the summary prints before collapsing the rest.
 _SUMMARY_BLACKLIST = 8
 
@@ -150,6 +154,25 @@ def _tag_completer(provider_key: str | None = None) -> Any:
         return found
 
     class _SiteAwareTags(Completer):
+        def __init__(self) -> None:
+            self._session: Any = None
+            self._resolver: Any = None
+
+        async def _get_site_session(self) -> Any:
+            if self._session is None or self._session.closed:
+                from ..tags.store import open_tag_session
+
+                self._session, self._resolver = open_tag_session(proxy=load_proxy(), timeout=4.0)
+            return self._session
+
+        async def aclose(self) -> None:
+            if self._session is not None and not self._session.closed:
+                await self._session.close()
+            self._session = None
+            if self._resolver is not None:
+                await self._resolver.close()
+            self._resolver = None
+
         def get_completions(self, document: Any, complete_event: Any):
             word = typed_word(document)
             if len(word) < 2:
@@ -163,20 +186,16 @@ def _tag_completer(provider_key: str | None = None) -> Any:
                 return
             if provider_key is not None:
                 try:
-                    from ..tags.store import fetch_site_tags, open_tag_session
+                    from ..tags.store import fetch_site_tags
 
                     creds = load_credentials().get(provider_key)
-                    session, resolver = open_tag_session(proxy=load_proxy(), timeout=4.0)
-                    try:
-                        site_hints = await fetch_site_tags(
-                            provider_key,
-                            session,
-                            word,
-                            creds.for_url() if creds else None,
-                        )
-                    finally:
-                        await session.close()
-                        await resolver.close()
+                    session = await self._get_site_session()
+                    site_hints = await fetch_site_tags(
+                        provider_key,
+                        session,
+                        word,
+                        creds.for_url() if creds else None,
+                    )
                     if site_hints:
                         for completion in as_completions(word, site_hints):
                             yield completion
@@ -209,13 +228,19 @@ async def _ask_sources(q: ModuleType, defaults: dict[str, Any]) -> list[str] | N
         *(q.Choice(title=PROVIDERS[key].title, value=key, checked=key in preset) for key in PROVIDERS),
         q.Choice(title=t("tui.source_all"), value=ALL, checked=ALL in preset),
     ]
-    return await q.checkbox(
+    selected = await q.checkbox(
         t("tui.sources"),
         choices=choices,
         validate=_at_least_one,
         instruction=t("tui.sources_hint"),
         style=style.build_style(),
     ).ask_async()
+    if selected is None:
+        return None
+    deduped = list(dict.fromkeys(selected))
+    if ALL in deduped or len({k for k in deduped if k in PROVIDERS}) == len(PROVIDERS):
+        return [ALL]
+    return deduped
 
 
 async def _ask_tags(
@@ -246,14 +271,18 @@ async def _ask_tags(
             preset_map = defaults.get("source_tags") or {}
             for key in specific:
                 title = PROVIDERS[key].title
-                answer = await q.text(
-                    t("tui.tags_for_source", source=title),
-                    default=str(preset_map.get(key) or defaults.get("tags") or ""),
-                    instruction=t("tui.tags_hint_site", source=PROVIDERS[key].short or key),
-                    style=style.build_style(),
-                    completer=_tag_completer(provider_key=key),
-                    complete_style=CompleteStyle.MULTI_COLUMN,
-                ).ask_async()
+                completer = _tag_completer(provider_key=key)
+                try:
+                    answer = await q.text(
+                        t("tui.tags_for_source", source=title),
+                        default=str(preset_map.get(key) or defaults.get("tags") or ""),
+                        instruction=t("tui.tags_hint_site", source=PROVIDERS[key].short or key),
+                        style=style.build_style(),
+                        completer=completer,
+                        complete_style=CompleteStyle.MULTI_COLUMN,
+                    ).ask_async()
+                finally:
+                    await completer.aclose()
                 if answer is None:
                     return None
                 per_site[key] = answer.strip()
@@ -266,14 +295,18 @@ async def _ask_tags(
         if single_site
         else t("tui.tags_hint")
     )
-    answer = await q.text(
-        t("tui.tags"),
-        default=str(defaults.get("tags") or ""),
-        instruction=instruction,
-        style=style.build_style(),
-        completer=_tag_completer(provider_key=single_site),
-        complete_style=CompleteStyle.MULTI_COLUMN,
-    ).ask_async()
+    completer = _tag_completer(provider_key=single_site)
+    try:
+        answer = await q.text(
+            t("tui.tags"),
+            default=str(defaults.get("tags") or ""),
+            instruction=instruction,
+            style=style.build_style(),
+            completer=completer,
+            complete_style=CompleteStyle.MULTI_COLUMN,
+        ).ask_async()
+    finally:
+        await completer.aclose()
     if answer is None:
         return None
     return answer.strip(), ({single_site: answer.strip()} if single_site else {})
@@ -318,7 +351,7 @@ async def _ask_order(q: ModuleType, defaults: dict[str, Any]) -> str | None:
     return None if answer is None else ("" if answer == "new" else answer)
 
 
-async def _ask_rating(q: ModuleType, defaults: dict[str, Any]) -> str | None:
+async def _ask_rating(q: ModuleType, defaults: dict[str, Any]) -> Any:
     """Allowed content category."""
     preset = str(defaults.get("rating") or "all").lower()
     choices = [q.Choice(title=t(label), value=code) for code, _, label in _RATING_OPTIONS]
@@ -329,6 +362,8 @@ async def _ask_rating(q: ModuleType, defaults: dict[str, Any]) -> str | None:
         instruction=t("tui.category_hint"),
         style=style.build_style(),
     ).ask_async()
+    if answer is None:
+        return _CANCELLED
     for code, value, _ in _RATING_OPTIONS:
         if code == answer:
             return value
@@ -359,7 +394,7 @@ async def _ask_out(q: ModuleType, defaults: dict[str, Any]) -> Path | None:
     return out
 
 
-async def _ask_aspect(q: ModuleType, defaults: dict[str, Any]) -> tuple[float, float] | None:
+async def _ask_aspect(q: ModuleType, defaults: dict[str, Any]) -> Any:
     """Aspect-ratio window, asked only for the custom option."""
     options = (
         (_GEOMETRY_WALLPAPERS, "tui.geometry_wallpapers"),
@@ -377,7 +412,7 @@ async def _ask_aspect(q: ModuleType, defaults: dict[str, Any]) -> tuple[float, f
         style=style.build_style(),
     ).ask_async()
     if answer is None:
-        return None
+        return _CANCELLED
     if answer == _GEOMETRY_WALLPAPERS:
         return WALLPAPER_ASPECT
     if answer == _GEOMETRY_AVATARS:
@@ -386,13 +421,13 @@ async def _ask_aspect(q: ModuleType, defaults: dict[str, Any]) -> tuple[float, f
         return None
     raw = await q.text(
         t("tui.aspect"),
-        default="",
+        default=str(defaults.get("aspect_text") or ""),
         validate=_aspect_range,
         instruction=t("tui.aspect_hint"),
         style=style.build_style(),
     ).ask_async()
     if raw is None:
-        return None
+        return _CANCELLED
     return parse_aspect_range(raw)
 
 
@@ -532,7 +567,7 @@ def _print_summary(answers: dict[str, Any]) -> None:
         console.print(f"  [dim]{t('tui.summary_blacklist'):<{width}}[/]  {shown}")
 
 
-async def _pick_preset(q: ModuleType) -> dict[str, Any]:
+async def _pick_preset(q: ModuleType) -> Any:
     """Предлагает выбрать сохранённый пресет или начать новый поиск."""
     while True:
         saved = preset_store.load_presets()
@@ -551,7 +586,9 @@ async def _pick_preset(q: ModuleType) -> dict[str, Any]:
             default="__new__",
             style=style.build_style(),
         ).ask_async()
-        if picked is None or picked == "__new__":
+        if picked is None:
+            return _CANCELLED
+        if picked == "__new__":
             return {}
         if picked == "__delete__":
             target = await q.select(
@@ -559,6 +596,8 @@ async def _pick_preset(q: ModuleType) -> dict[str, Any]:
                 choices=[q.Choice(title=name, value=name) for name in saved],
                 style=style.build_style(),
             ).ask_async()
+            if target is None:
+                return _CANCELLED
             if target:
                 preset_store.delete_preset(target)
             continue
@@ -572,7 +611,10 @@ async def run_wizard(defaults: dict[str, Any] | None = None, *, offer_presets: b
     try:
         style.banner()
         if offer_presets and not defaults:
-            preset = await _pick_preset(q)
+            picked = await _pick_preset(q)
+            if picked is _CANCELLED:
+                return None
+            preset = picked
         style.section("tui.step_sources")
         sources = await _ask_sources(q, preset)
         if sources is None:
@@ -590,9 +632,13 @@ async def run_wizard(defaults: dict[str, Any] | None = None, *, offer_presets: b
         if order is None:
             return None
         rating = await _ask_rating(q, preset)
+        if rating is _CANCELLED:
+            return None
 
         style.section("tui.step_geometry")
         aspect = await _ask_aspect(q, preset)
+        if aspect is _CANCELLED:
+            return None
 
         style.section("tui.step_blacklist")
         blacklist = await _ask_blacklist(q, preset)

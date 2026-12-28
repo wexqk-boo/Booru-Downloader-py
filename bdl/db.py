@@ -6,6 +6,7 @@ run history, accumulated failures.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from pathlib import Path
@@ -88,6 +89,7 @@ class Database:
     def __init__(self, path: Path | str) -> None:
         self._path = str(path)
         self._conn: aiosqlite.Connection | None = None
+        self._write_lock = asyncio.Lock()
 
     async def open(self) -> None:
         path = Path(self._path)
@@ -95,6 +97,7 @@ class Database:
         self._conn = await aiosqlite.connect(str(path))
         await self._conn.execute("PRAGMA journal_mode=WAL")
         await self._conn.execute("PRAGMA synchronous=NORMAL")
+        await self._conn.execute("PRAGMA busy_timeout=5000")
         await self._conn.executescript(SCHEMA)
         await self._migrate()
         await self._conn.commit()
@@ -192,93 +195,98 @@ class Database:
         sha256: str | None,
         phash: str | None = None,
     ) -> None:
-        await self.conn.execute(
-            """
-            INSERT INTO downloads (uid, source, post_id, file_path, file_size, ext,
-                                   tags, rating, width, height, score, file_url, sha256, phash, downloaded_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(uid) DO UPDATE SET
-                file_path = excluded.file_path, file_size = excluded.file_size,
-                ext = excluded.ext, tags = excluded.tags, rating = excluded.rating,
-                width = excluded.width, height = excluded.height, score = excluded.score,
-                file_url = excluded.file_url, sha256 = excluded.sha256, phash = excluded.phash,
-                downloaded_at = excluded.downloaded_at
-            """,
-            (
-                post.uid,
-                post.source,
-                post.id,
-                file_path,
-                file_size,
-                ext,
-                json.dumps(list(post.tags), ensure_ascii=False),
-                post.rating,
-                post.width,
-                post.height,
-                post.score,
-                post.file_url,
-                sha256,
-                phash,
-                time.time(),
-            ),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO downloads (uid, source, post_id, file_path, file_size, ext,
+                                       tags, rating, width, height, score, file_url, sha256, phash, downloaded_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(uid) DO UPDATE SET
+                    file_path = excluded.file_path, file_size = excluded.file_size,
+                    ext = excluded.ext, tags = excluded.tags, rating = excluded.rating,
+                    width = excluded.width, height = excluded.height, score = excluded.score,
+                    file_url = excluded.file_url, sha256 = excluded.sha256, phash = excluded.phash,
+                    downloaded_at = excluded.downloaded_at
+                """,
+                (
+                    post.uid,
+                    post.source,
+                    post.id,
+                    file_path,
+                    file_size,
+                    ext,
+                    json.dumps(list(post.tags), ensure_ascii=False),
+                    post.rating,
+                    post.width,
+                    post.height,
+                    post.score,
+                    post.file_url,
+                    sha256,
+                    phash,
+                    time.time(),
+                ),
+            )
+            await self.conn.commit()
 
     async def record_download_batch(self, rows: list[tuple]) -> None:
         """Write a batch of downloads in one commit()."""
         if not rows:
             return
-        await self.conn.executemany(
-            """
-            INSERT INTO downloads (uid, source, post_id, file_path, file_size, ext,
-                                   tags, rating, width, height, score, file_url, sha256, phash, downloaded_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(uid) DO UPDATE SET
-                file_path = excluded.file_path, file_size = excluded.file_size,
-                ext = excluded.ext, tags = excluded.tags, rating = excluded.rating,
-                width = excluded.width, height = excluded.height, score = excluded.score,
-                file_url = excluded.file_url, sha256 = excluded.sha256, phash = excluded.phash,
-                downloaded_at = excluded.downloaded_at
-            """,
-            rows,
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.executemany(
+                """
+                INSERT INTO downloads (uid, source, post_id, file_path, file_size, ext,
+                                       tags, rating, width, height, score, file_url, sha256, phash, downloaded_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(uid) DO UPDATE SET
+                    file_path = excluded.file_path, file_size = excluded.file_size,
+                    ext = excluded.ext, tags = excluded.tags, rating = excluded.rating,
+                    width = excluded.width, height = excluded.height, score = excluded.score,
+                    file_url = excluded.file_url, sha256 = excluded.sha256, phash = excluded.phash,
+                    downloaded_at = excluded.downloaded_at
+                """,
+                rows,
+            )
+            await self.conn.commit()
 
     async def record_failure_batch(self, rows: list[tuple]) -> None:
         """Write a batch of failures in one commit()."""
         if not rows:
             return
-        await self.conn.executemany(
-            """
-            INSERT INTO failures (uid, source, post_id, error, failed_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(uid) DO UPDATE SET error = excluded.error, failed_at = excluded.failed_at
-            """,
-            rows,
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.executemany(
+                """
+                INSERT INTO failures (uid, source, post_id, error, failed_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(uid) DO UPDATE SET error = excluded.error, failed_at = excluded.failed_at
+                """,
+                rows,
+            )
+            await self.conn.commit()
 
     async def record_failure(self, post: Post, error: str) -> None:
-        await self.conn.execute(
-            """
-            INSERT INTO failures (uid, source, post_id, error, failed_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(uid) DO UPDATE SET error = excluded.error, failed_at = excluded.failed_at
-            """,
-            (post.uid, post.source, post.id, error[:500], time.time()),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO failures (uid, source, post_id, error, failed_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(uid) DO UPDATE SET error = excluded.error, failed_at = excluded.failed_at
+                """,
+                (post.uid, post.source, post.id, error[:500], time.time()),
+            )
+            await self.conn.commit()
 
     # -- runs -------------------------------------------------------------
     async def start_run(self, source: str, tags: str) -> int:
-        cursor = await self.conn.execute(
-            "INSERT INTO runs (started_at, source, tags) VALUES (?, ?, ?)",
-            (time.time(), source, tags),
-        )
-        await self.conn.commit()
-        run_id = cursor.lastrowid
-        await cursor.close()
-        return int(run_id)
+        async with self._write_lock:
+            cursor = await self.conn.execute(
+                "INSERT INTO runs (started_at, source, tags) VALUES (?, ?, ?)",
+                (time.time(), source, tags),
+            )
+            await self.conn.commit()
+            run_id = cursor.lastrowid
+            await cursor.close()
+            return int(run_id)
 
     async def finish_run(
         self,
@@ -290,14 +298,15 @@ class Database:
         skipped: int,
         failed: int,
     ) -> None:
-        await self.conn.execute(
-            """
-            UPDATE runs SET finished_at = ?, found = ?, filtered = ?, downloaded = ?, skipped = ?, failed = ?
-            WHERE id = ?
-            """,
-            (time.time(), found, filtered, downloaded, skipped, failed, run_id),
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                UPDATE runs SET finished_at = ?, found = ?, filtered = ?, downloaded = ?, skipped = ?, failed = ?
+                WHERE id = ?
+                """,
+                (time.time(), found, filtered, downloaded, skipped, failed, run_id),
+            )
+            await self.conn.commit()
 
     # -- summary ----------------------------------------------------------
     async def all_uids(self) -> set[str]:
@@ -322,11 +331,12 @@ class Database:
         """
         if not updates:
             return 0
-        await self.conn.executemany(
-            "UPDATE downloads SET file_path = ? WHERE uid = ?",
-            [(path, uid) for uid, path in updates],
-        )
-        await self.conn.commit()
+        async with self._write_lock:
+            await self.conn.executemany(
+                "UPDATE downloads SET file_path = ? WHERE uid = ?",
+                [(path, uid) for uid, path in updates],
+            )
+            await self.conn.commit()
         return len(updates)
 
     async def prune_stale(self, dry_run: bool = False, under: Path | None = None) -> dict[str, int]:
@@ -350,8 +360,9 @@ class Database:
                 missing[source] = missing.get(source, 0) + 1
                 stale.append(uid)
         if stale and not dry_run:
-            await self.conn.executemany("DELETE FROM downloads WHERE uid = ?", [(uid,) for uid in stale])
-            await self.conn.commit()
+            async with self._write_lock:
+                await self.conn.executemany("DELETE FROM downloads WHERE uid = ?", [(uid,) for uid in stale])
+                await self.conn.commit()
         missing["total"] = len(stale)
         return missing
 

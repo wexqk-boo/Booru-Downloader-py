@@ -7,14 +7,16 @@ index when the network or API stays silent.
 
 from __future__ import annotations
 
-import asyncio
 import logging
+from urllib.parse import quote_plus
 
 import aiohttp
 
 from .. import USER_AGENT
+from ..config import load_proxy
 from ..filters import canonical
 from .catalog import ALIASES, RU_SLANG, TAG_LIBRARY
+from .store import open_tag_session
 
 LOG = logging.getLogger(__name__)
 
@@ -28,21 +30,25 @@ _LOCAL_INDEX: frozenset[str] = frozenset(
 _MOEBoorU_TAG_API = "https://yande.re/tag.json?name={prefix}&limit=10"
 
 _session: aiohttp.ClientSession | None = None
+_resolver: object | None = None
 
 
 async def get_session() -> aiohttp.ClientSession:
-    """Shared ClientSession for autocomplete (connection pooling)."""
-    global _session
+    """Shared ClientSession for autocomplete (connection pooling + DoH/proxy)."""
+    global _session, _resolver
     if _session is None or _session.closed:
-        _session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4))
+        _session, _resolver = open_tag_session(proxy=load_proxy(), timeout=4.0)
     return _session
 
 
 async def close_session() -> None:
-    global _session
+    global _session, _resolver
     if _session is not None and not _session.closed:
         await _session.close()
     _session = None
+    if _resolver is not None:
+        await _resolver.close()  # type: ignore[union-attr]
+    _resolver = None
 
 
 def _local_hints(prefix: str, limit: int = 10) -> list[str]:
@@ -56,7 +62,10 @@ async def _remote_hints(prefix: str, limit: int = 10) -> list[str]:
     """Query moebooru tag.json (yande.re); works without auth."""
     try:
         session = await get_session()
-        async with session.get(_MOEBoorU_TAG_API.format(prefix=prefix), headers={"User-Agent": USER_AGENT}) as response:
+        async with session.get(
+            _MOEBoorU_TAG_API.format(prefix=quote_plus(prefix)),
+            headers={"User-Agent": USER_AGENT},
+        ) as response:
             if response.status != 200:
                 return []
             data = await response.json()
@@ -64,42 +73,6 @@ async def _remote_hints(prefix: str, limit: int = 10) -> list[str]:
     except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
         LOG.debug("remote autocomplete unavailable: %s", exc)
         return []
-
-
-def _fuzzy_fix_blocking(tags: str, cutoff: float = 0.6) -> str:
-    """Synchronous part of fuzzy_fix (call via asyncio.to_thread)."""
-    out: list[str] = []
-    try:
-        from rapidfuzz import fuzz as rf_fuzz
-        from rapidfuzz import process as rf_process
-
-        _HAS_RAPIDFUZZ = True
-    except ImportError:
-        _HAS_RAPIDFUZZ = False
-
-    for token in tags.split():
-        if token.startswith("-"):
-            out.append(token)
-            continue
-        if _HAS_RAPIDFUZZ:
-            match = rf_process.extractOne(token, _LOCAL_INDEX, scorer=rf_fuzz.ratio, score_cutoff=cutoff * 100)
-            out.append(match[0] if match else token)
-            continue
-        # Fallback: difflib.
-        from difflib import SequenceMatcher
-
-        best, best_ratio = token, cutoff
-        for cand in _LOCAL_INDEX:
-            ratio = SequenceMatcher(None, token, cand).ratio()
-            if ratio > best_ratio:
-                best, best_ratio = cand, ratio
-        out.append(best)
-    return " ".join(out)
-
-
-async def fuzzy_fix(tags: str, cutoff: float = 0.6) -> str:
-    """Fix typos; runs in a worker thread so it never stalls the event loop."""
-    return await asyncio.to_thread(_fuzzy_fix_blocking, tags, cutoff)
 
 
 # Popular board tags, loaded once. Big enough to catch real typos, small
@@ -195,8 +168,3 @@ async def suggest_tags(prefix: str, limit: int = 10) -> list[str]:
             seen.add(tag)
             merged.append(tag)
     return merged[:limit]
-
-
-def prewarm_autocomplete() -> None:
-    """Warm the cache; calling this at startup is optional."""
-    return

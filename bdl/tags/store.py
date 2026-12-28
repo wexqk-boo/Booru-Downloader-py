@@ -9,10 +9,10 @@ and a 24-hour disk cache.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import csv
 import json
 import logging
-import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,16 +21,14 @@ from urllib.parse import quote_plus
 import aiohttp
 
 from .. import USER_AGENT, XBOORU_HEADERS
-from ..config import xdg_cache_home, xdg_data_home
-from ..net.doh import DoHResolver
+from ..config import atomic_write_text, load_proxy, load_zerochan_username, xdg_cache_home, xdg_data_home
+from ..net.doh import DoHResolver, build_connector
 
 LOG = logging.getLogger(__name__)
 
 DB_URL = "https://raw.githubusercontent.com/DominikDoom/a1111-sd-webui-tagcomplete/main/tags/danbooru.csv"
 REFRESH_TTL = 7 * 24 * 3600  # 7 days
 DOWNLOAD_TIMEOUT = 90
-
-CACHE_DIR = xdg_cache_home() / "bdl"
 
 _db_cache: tuple[float, TagData] | None = None
 
@@ -42,18 +40,22 @@ class TagData:
     aliases: dict[str, str]
 
 
+def cache_dir() -> Path:
+    return xdg_cache_home() / "bdl"
+
+
 def db_path() -> Path:
     return xdg_data_home() / "bdl" / "danbooru-tags.csv"
 
 
 def _headers_for_site(provider_key: str) -> dict[str, str]:
-    from ..providers import E621_USER_AGENT, ZEROCHAN_USER_AGENT
+    from ..providers import E621_USER_AGENT, zerochan_user_agent
 
     if provider_key == "xbooru":
         return dict(XBOORU_HEADERS)
     if provider_key == "zerochan":
         return {
-            "User-Agent": ZEROCHAN_USER_AGENT,
+            "User-Agent": zerochan_user_agent(load_zerochan_username()),
             "Referer": "https://www.zerochan.net/",
             "Accept": "*/*",
         }
@@ -65,11 +67,11 @@ def _headers_for_site(provider_key: str) -> dict[str, str]:
 def open_tag_session(proxy: str = "", timeout: float = 15.0) -> tuple[aiohttp.ClientSession, DoHResolver]:
     """Create an ``aiohttp.ClientSession`` backed by ``DoHResolver`` for tag lookups."""
     resolver = DoHResolver(proxy=proxy or None)
-    connector = aiohttp.TCPConnector(limit=12, ttl_dns_cache=300, enable_cleanup_closed=True, resolver=resolver)
+    connector, session_proxy = build_connector(proxy or None, resolver, limit=12)
     session = aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=timeout, connect=5, sock_read=10),
         connector=connector,
-        proxy=proxy or None,
+        proxy=session_proxy,
     )
     return session, resolver
 
@@ -131,7 +133,7 @@ async def ensure_db(force: bool = False) -> Path | None:
     if force or not path.is_file() or stale:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(path.suffix + ".tmp")
-        session, resolver = open_tag_session(timeout=DOWNLOAD_TIMEOUT)
+        session, resolver = open_tag_session(proxy=load_proxy(), timeout=DOWNLOAD_TIMEOUT)
         try:
             ok = await _download(tmp, session)
         finally:
@@ -168,18 +170,14 @@ def _dump_data(path: Path, key: tuple[int, int]) -> TagData | None:
     """Parse the CSV and write ``(key, TagData)`` to a JSON cache next to it."""
     data = parse_csv(path)
     cache_file = _json_cache_path(path)
-    tmp = cache_file.with_suffix(".json.tmp")
     payload = {
         "key": list(key),
         "names": data.names,
         "counts": data.counts,
         "aliases": data.aliases,
     }
-    try:
-        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, cache_file)
-    except OSError:
-        tmp.unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+        atomic_write_text(cache_file, json.dumps(payload, ensure_ascii=False), prefix=".tag-cache-")
     # Remove legacy pickle cache if present.
     path.with_suffix(".pkl").unlink(missing_ok=True)
     return data
@@ -230,15 +228,15 @@ def db_hints(data: TagData, prefix: str, limit: int = 10) -> list[str]:
 
 
 def db_popular(data: TagData, limit: int = 25) -> list[str]:
-    """Random sample weighted by popularity (post count)."""
+    """Random sample from the top-ranked popular tags (post count)."""
     import random
 
     if not data.names:
         return []
-    limit = min(limit, len(data.names))
     ordered = sorted(zip(data.names, data.counts, strict=True), key=lambda pair: pair[1], reverse=True)
-    top = [name for name, _ in ordered]
-    return random.sample(top, limit)
+    pool_size = max(limit * 20, 500)
+    top = [name for name, _ in ordered[:pool_size]]
+    return random.sample(top, min(limit, len(top)))
 
 
 # --- Native board tag lists (live prefix search) ---
@@ -339,17 +337,18 @@ async def fetch_site_tags(
                 url += f"&{key}={quote_plus(value)}"
 
     safe_prefix = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in prefix[:24])
-    cache = CACHE_DIR / f"site-tags-{provider_key}-{safe_prefix}.json"
-    legacy_cache = CACHE_DIR / f"site-tags-{provider_key}-{safe_prefix}.cache"
+    base_cache_dir = cache_dir()
+    cache = base_cache_dir / f"site-tags-{provider_key}-{safe_prefix}.json"
+    legacy_cache = base_cache_dir / f"site-tags-{provider_key}-{safe_prefix}.cache"
     now = time.time()
-    if cache.is_file() and now - cache.stat().st_mtime < 24 * 3600:
-        try:
+    try:
+        if cache.is_file() and now - cache.stat().st_mtime < 24 * 3600:
             raw = await asyncio.to_thread(cache.read_text, "utf-8")
             cached = json.loads(raw)
             if isinstance(cached, list):
                 return [str(x) for x in cached]
-        except (OSError, ValueError):
-            pass
+    except (OSError, ValueError):
+        pass
     try:
         async with session.get(url, headers=_headers_for_site(provider_key)) as resp:
             if resp.status != 200:
@@ -367,8 +366,12 @@ async def fetch_site_tags(
         else:
             names = []
         if names:
-            CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            await asyncio.to_thread(cache.write_text, json.dumps(names, ensure_ascii=False), "utf-8")
+            await asyncio.to_thread(
+                atomic_write_text,
+                cache,
+                json.dumps(names, ensure_ascii=False),
+                prefix=".site-tags-",
+            )
             legacy_cache.unlink(missing_ok=True)
         return names
     except (TimeoutError, aiohttp.ClientError, OSError, ValueError) as exc:

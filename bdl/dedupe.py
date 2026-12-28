@@ -211,9 +211,13 @@ def apply_dedupe(report: DedupeReport, *, delete: bool = False) -> DedupeReport:
             try:
                 entry.path.unlink(missing_ok=True)
                 report.deleted.append(entry.path)
-                sidecar = json_dir / f"{entry.path.stem}.json"
-                if sidecar.is_file():
-                    sidecar.unlink(missing_ok=True)
+                for sidecar in (
+                    entry.path.parent / "json" / f"{entry.path.name}.json",
+                    entry.path.parent / "json" / f"{entry.path.stem}.json",
+                    json_dir / f"{entry.path.stem}.json",
+                ):
+                    if sidecar.is_file():
+                        sidecar.unlink(missing_ok=True)
             except OSError as exc:
                 report.failed.append((entry.path, str(exc)))
     return report

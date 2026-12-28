@@ -69,15 +69,29 @@ def _default_log_file() -> Path:
 
 
 def _setup_logging(verbose: bool, log_file: Path | None = None) -> None:
-    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    from rich import get_console
+    from rich.logging import RichHandler
+
+    console_handler = RichHandler(
+        console=get_console(),
+        show_time=True,
+        show_path=False,
+        markup=False,
+        rich_tracebacks=False,
+        omit_repeated_times=False,
+        log_time_format="%H:%M:%S",
+    )
+    console_handler.setFormatter(logging.Formatter("%(message)s"))
+    handlers: list[logging.Handler] = [console_handler]
     if log_file is not None:
         log_file.parent.mkdir(parents=True, exist_ok=True)
-        handlers.append(logging.FileHandler(log_file, encoding="utf-8"))
+        file_handler = logging.FileHandler(log_file, encoding="utf-8")
+        file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", datefmt="%H:%M:%S"))
+        handlers.append(file_handler)
     logging.basicConfig(
         level=logging.DEBUG if verbose else logging.INFO,
-        format="%(asctime)s %(levelname)-7s %(message)s",
-        datefmt="%H:%M:%S",
         handlers=handlers,
+        force=True,
     )
 
 
@@ -251,7 +265,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser(
         "search", parents=[_common_parser()], help="search without downloading", conflict_handler="resolve"
     )
-    sp.add_argument("-s", "--source", required=True, choices=SOURCE_CHOICES, help="source, or 'all'")
+    sp.add_argument("-s", "--source", required=True, help=f"comma separated sources, or '{ALL}'")
     sp.add_argument("-t", "--tags", required=True, help="space separated tags, quote them")
     sp.add_argument("--limit", type=int, default=50, help="posts to show per source")
     sp.add_argument("--per-page", type=int, default=50)
@@ -307,6 +321,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="one or more tags (add/remove); `clear` takes none",
     )
     sp.set_defaults(func=cmd_blacklist)
+
+    sp = sub.add_parser(
+        "alias",
+        parents=[_common_parser()],
+        help="manage custom tag aliases (~/.config/bdl/tag_aliases.json)",
+        conflict_handler="resolve",
+    )
+    sp.add_argument(
+        "action",
+        choices=["list", "add", "remove"],
+        help="list, add <from_tag> <to_tag>, or remove <from_tag>",
+    )
+    sp.add_argument("from_tag", nargs="?", default=None, help="source tag to map")
+    sp.add_argument("to_tag", nargs="?", default=None, help="replacement tag (for add)")
+    sp.add_argument(
+        "-s",
+        "--source",
+        default="*",
+        help="board key (e.g. yandere, konachan) or '*' for global",
+    )
+    sp.set_defaults(func=cmd_alias)
 
     sp = sub.add_parser(
         "prune-stale",
@@ -497,7 +532,7 @@ def check_batch_args(args: argparse.Namespace) -> str | None:
     except ValueError as exc:
         return str(exc)
     source = getattr(args, "source", None)
-    if source is not None:
+    if source is not None and getattr(args, "command", None) != "alias":
         try:
             resolve_sources(source)
         except ProviderError as exc:
@@ -519,10 +554,12 @@ async def _resolve_per_provider(
     providers: list[Provider],
     tags_by_provider: dict[str, str],
     shim: ClientSettingsShim,
+    *,
+    db_path: Path | None = None,
 ) -> dict[str, Resolution]:
     from .tags.resolver import TagCache, TagResolver
 
-    resolver = TagResolver(shim, cache=TagCache(default_db_path()))
+    resolver = TagResolver(shim, cache=TagCache(db_path or default_db_path()))
     try:
         tasks = [
             resolver.resolve(provider.key, tags_by_provider.get(provider.key, ""))
@@ -548,6 +585,45 @@ async def _resolve_per_provider(
     return out
 
 
+def _with_server_rating(
+    provider: Provider,
+    tags: str,
+    rating_set: set[str] | None,
+    creds: dict[str, str],
+    order: str = "",
+) -> str:
+    """Append a server-side ``rating:`` tag when the board supports it and has tag budget."""
+    if not rating_set or provider.kind == "zerochan":
+        return tags
+    tokens = tags.split()
+    if any(tok.lower().lstrip("-").startswith("rating:") for tok in tokens):
+        return tags
+
+    if rating_set == set(SAFE_RATINGS):
+        bucket = "safe"
+    elif rating_set == set(SUGGESTIVE_RATINGS):
+        bucket = "suggestive"
+    elif rating_set == set(NSFW_RATINGS):
+        bucket = "nsfw"
+    else:
+        return tags
+
+    if provider.key == "gelbooru":
+        tag = {"safe": "rating:general", "suggestive": "rating:questionable", "nsfw": "rating:explicit"}[bucket]
+    elif provider.kind == "danbooru":
+        tag = {"safe": "rating:g", "suggestive": "rating:q", "nsfw": "rating:e"}[bucket]
+    elif provider.key in ("e621", "e926") or provider.kind == "moebooru":
+        tag = {"safe": "rating:s", "suggestive": "rating:q", "nsfw": "rating:e"}[bucket]
+    else:
+        tag = {"safe": "rating:safe", "suggestive": "rating:questionable", "nsfw": "rating:explicit"}[bucket]
+
+    max_tags = provider.effective_max_tags(creds)
+    reserved = 1 if (order == "top" and (provider.key == "gelbooru" or provider.kind in ("danbooru", "moebooru"))) else 0
+    if max_tags > 0 and len(tokens) + reserved + 1 > max_tags:
+        return tags
+    return f"{tags} {tag}".strip()
+
+
 async def _execute_batch(args: argparse.Namespace, db: Database) -> tuple[dict[str, BatchStats], bool, list[str]]:
     creds = load_credentials(args.env_file)
     proxy = load_proxy(args.env_file)
@@ -565,8 +641,10 @@ async def _execute_batch(args: argparse.Namespace, db: Database) -> tuple[dict[s
                 tags_by_provider[key] = await _fixed_tags(raw_tags)
 
     aspect_range = resolve_aspect_range(args)
-    # Sakugabooru — видео-борда; при выборе "all" для обоев/аватаров пропускаем её
+    # Sakugabooru — видео-борда; при выборе "all" для обоев/аватаров пропускаем её с явным логом
     if aspect_range is not None and ALL in [chunk.strip() for chunk in args.source.split(",")]:
+        if any(p.key == "sakugabooru" for p in providers):
+            LOG.info("sakugabooru skipped for wallpaper/avatar aspect filter (video-only board)")
         providers = [p for p in providers if p.key != "sakugabooru"]
     rating_set = resolve_rating_set(args)
     blacklist = load_blacklist()
@@ -590,7 +668,9 @@ async def _execute_batch(args: argparse.Namespace, db: Database) -> tuple[dict[s
     resolutions: dict[str, Resolution] = {}
     if not getattr(args, "no_tag_resolve", False) and any(v.strip() for v in tags_by_provider.values()):
         try:
-            resolutions = await _resolve_per_provider(providers, tags_by_provider, shim)
+            resolutions = await _resolve_per_provider(
+                providers, tags_by_provider, shim, db_path=args.db or default_db_path()
+            )
         except Exception as exc:
             LOG.warning("tag resolution unavailable: %s", exc)
             resolutions = {}
@@ -629,14 +709,21 @@ async def _execute_batch(args: argparse.Namespace, db: Database) -> tuple[dict[s
             progress=not args.no_progress,
             preview=not args.no_preview,
             adaptive=not args.no_adaptive,
+            zerochan_username=shim.credentials_for("zerochan").get("login", ""),
         ) as downloader,
     ):
         if len(providers) == 1 or parallel_sources == 1:
             for provider in providers:
                 provider_tags = resolutions.get(provider.key)
                 raw_tags = tags_by_provider.get(provider.key, "")
-                tags = provider_tags.tags if provider_tags and provider_tags.tags else raw_tags
+                if raw_tags.strip() and provider_tags is not None and not provider_tags.tags.strip():
+                    LOG.info("%s: skipped — tag not on this board (%s)", provider.key, raw_tags.strip())
+                    all_stats[provider.key] = BatchStats()
+                    continue
+                tags = provider_tags.tags if provider_tags is not None else raw_tags
+                tags = _with_server_rating(provider, tags, rating_set, shim.credentials_for(provider.key), args.order)
                 run_id = await db.start_run(provider.key, tags)
+                finished = False
                 try:
                     stats = await downloader.run_batch(
                         client,
@@ -648,10 +735,21 @@ async def _execute_batch(args: argparse.Namespace, db: Database) -> tuple[dict[s
                     )
                 except ProviderError as exc:
                     all_sources_failed = True
-                    failed_providers.append(f"{provider.key} ({exc})")
-                    LOG.warning("%s: %s", provider.title, exc)
+                    msg = str(exc)
+                    failed_providers.append(f"{provider.key} ({msg})")
+                    if msg.startswith(provider.title):
+                        LOG.warning("%s", msg)
+                    else:
+                        LOG.warning("%s: %s", provider.title, msg)
                     await db.finish_run(run_id, found=0, filtered=0, downloaded=0, skipped=0, failed=0)
+                    finished = True
                     continue
+                finally:
+                    if not finished:
+                        with contextlib.suppress(BaseException):
+                            await asyncio.shield(
+                                db.finish_run(run_id, found=0, filtered=0, downloaded=0, skipped=0, failed=0)
+                            )
                 await db.finish_run(
                     run_id,
                     found=stats.found,
@@ -660,6 +758,7 @@ async def _execute_batch(args: argparse.Namespace, db: Database) -> tuple[dict[s
                     skipped=stats.skipped,
                     failed=stats.failed,
                 )
+                finished = True
                 all_stats[provider.key] = stats
         else:
             # Multi-source parallel mode: 2-3 boards stream concurrently through the shared pool.
@@ -671,7 +770,6 @@ async def _execute_batch(args: argparse.Namespace, db: Database) -> tuple[dict[s
                 shared_bar.start(f"{len(providers)} boards", 0)
 
             board_sem = asyncio.Semaphore(parallel_sources)
-            total_failures = 0
 
             async def _shared_monitor() -> None:
                 seen_failures = 0
@@ -684,16 +782,23 @@ async def _execute_batch(args: argparse.Namespace, db: Database) -> tuple[dict[s
                     downloader._window_start = now
                     if shared_bar is not None:
                         shared_bar.adaptive_note(downloader._pool.limit, speed)
-                    await downloader._adapt_pool(speed, total_failures, seen_failures)
-                    seen_failures = total_failures
+                    current_failures = downloader._failure_count
+                    await downloader._adapt_pool(speed, current_failures, seen_failures)
+                    seen_failures = current_failures
 
             async def _run_one(provider: Provider) -> None:
-                nonlocal all_sources_failed, total_failures
+                nonlocal all_sources_failed
                 provider_tags = resolutions.get(provider.key)
                 raw_tags = tags_by_provider.get(provider.key, "")
-                tags = provider_tags.tags if provider_tags and provider_tags.tags else raw_tags
+                if raw_tags.strip() and provider_tags is not None and not provider_tags.tags.strip():
+                    LOG.info("%s: skipped — tag not on this board (%s)", provider.key, raw_tags.strip())
+                    all_stats[provider.key] = BatchStats()
+                    return
+                tags = provider_tags.tags if provider_tags is not None else raw_tags
+                tags = _with_server_rating(provider, tags, rating_set, shim.credentials_for(provider.key), args.order)
                 async with board_sem:
                     run_id = await db.start_run(provider.key, tags)
+                    finished = False
                     try:
                         stats = await downloader.run_batch(
                             client,
@@ -706,11 +811,21 @@ async def _execute_batch(args: argparse.Namespace, db: Database) -> tuple[dict[s
                         )
                     except ProviderError as exc:
                         all_sources_failed = True
-                        failed_providers.append(f"{provider.key} ({exc})")
-                        LOG.warning("%s: %s", provider.title, exc)
+                        msg = str(exc)
+                        failed_providers.append(f"{provider.key} ({msg})")
+                        if msg.startswith(provider.title):
+                            LOG.warning("%s", msg)
+                        else:
+                            LOG.warning("%s: %s", provider.title, msg)
                         await db.finish_run(run_id, found=0, filtered=0, downloaded=0, skipped=0, failed=0)
+                        finished = True
                         return
-                    total_failures += stats.failed
+                    finally:
+                        if not finished:
+                            with contextlib.suppress(BaseException):
+                                await asyncio.shield(
+                                    db.finish_run(run_id, found=0, filtered=0, downloaded=0, skipped=0, failed=0)
+                                )
                     await db.finish_run(
                         run_id,
                         found=stats.found,
@@ -719,6 +834,7 @@ async def _execute_batch(args: argparse.Namespace, db: Database) -> tuple[dict[s
                         skipped=stats.skipped,
                         failed=stats.failed,
                     )
+                    finished = True
                     all_stats[provider.key] = stats
 
             monitor_task = asyncio.create_task(_shared_monitor()) if not args.no_adaptive else None
@@ -744,20 +860,31 @@ async def cmd_search(args: argparse.Namespace) -> int:
     resolutions: dict[str, Resolution] = {}
     if not getattr(args, "no_tag_resolve", False) and args.tags:
         try:
-            resolutions = await _resolve_per_provider(providers, tags_by_provider, shim)
+            resolutions = await _resolve_per_provider(
+                providers, tags_by_provider, shim, db_path=args.db or default_db_path()
+            )
         except Exception as exc:
             LOG.warning("tag resolution unavailable: %s", exc)
     else:
         args.tags = await _fixed_tags(args.tags)
 
     found: list[tuple[str, Post]] = []
+    failed_sources: list[str] = []
     async with CliProviderClient(shim, max_concurrency=4) as client:
         for provider in providers:
             resolved = resolutions.get(provider.key)
-            query_tags = resolved.tags if resolved and resolved.tags else args.tags
-            posts = await Downloader.collect_posts(
-                client, provider.key, query_tags, args.limit, args.per_page, args.order
-            )
+            if args.tags.strip() and resolved is not None and not resolved.tags.strip():
+                LOG.info("%s: skipped — tag not on this board (%s)", provider.key, args.tags.strip())
+                continue
+            query_tags = resolved.tags if resolved is not None else args.tags
+            try:
+                posts = await Downloader.collect_posts(
+                    client, provider.key, query_tags, args.limit, args.per_page, args.order
+                )
+            except ProviderError as exc:
+                failed_sources.append(f"{provider.key} ({exc})")
+                LOG.warning("%s", exc)
+                continue
             found.extend((provider.key, post) for post in posts)
 
     if args.json:
@@ -784,7 +911,9 @@ async def cmd_search(args: argparse.Namespace) -> int:
             score = post.score if post.score is not None else "-"
             print(f"{post.uid:<26} {dims:>10} r={post.rating or '-':<4} s={score}  {' '.join(post.tags[:6])}")
             print(f"    {post.file_url}")
-    return 0
+    if failed_sources and not args.json:
+        _print_failed_providers(failed_sources)
+    return 1 if failed_sources and not found and len(failed_sources) == len(providers) else 0
 
 
 def _maybe_sync_wallctl(args: argparse.Namespace) -> None:
@@ -873,7 +1002,8 @@ async def cmd_tui(args: argparse.Namespace) -> int:
     args.aspect_range = answers.get("aspect")
     args.aspect_ratio = None
     args.wallpapers = args.avatars = False
-    args.blacklist = None
+    extra_blacklist = (answers.get("blacklist") or set()) - load_blacklist()
+    args.blacklist = ",".join(sorted(extra_blacklist)) if extra_blacklist else None
     rating = answers.get("rating")
     args.safe = rating == "safe"
     args.suggestive = rating == "suggestive"
@@ -957,6 +1087,46 @@ async def cmd_blacklist(args: argparse.Namespace) -> int:
         print(f"removed the family of {', '.join(removed)}")
     else:
         print("nothing removed — those tags were not in the saved blacklist")
+    return 0
+
+
+async def cmd_alias(args: argparse.Namespace) -> int:
+    from .tags.aliases import default_aliases_path, load_tag_aliases, remove_tag_alias, set_tag_alias
+
+    scope = (args.source or "*").strip().lower()
+    if scope != "*" and scope not in PROVIDERS:
+        available = ", ".join(["*", *sorted(PROVIDERS)])
+        print(f"Unknown source: {args.source!r} (available: {available})", file=sys.stderr)
+        return 2
+
+    if args.action == "list":
+        aliases = load_tag_aliases()
+        if not aliases:
+            print(f"No tag aliases configured ({default_aliases_path()}).")
+            return 0
+        scopes = (["*"] if "*" in aliases else []) + sorted(s for s in aliases if s != "*")
+        for sc in scopes:
+            label = "global (*)" if sc == "*" else sc
+            print(f"== {label} ==")
+            for src, dst in sorted(aliases[sc].items()):
+                print(f"  {src} -> {dst}")
+        return 0
+
+    if args.action == "add":
+        if not args.from_tag or not args.to_tag:
+            print("Usage: bdl alias add <from_tag> <to_tag> [--source <board>]", file=sys.stderr)
+            return 2
+        set_tag_alias(args.from_tag, args.to_tag, source=scope)
+        print(f"alias [{scope}]: {args.from_tag.strip().lower()} -> {args.to_tag.strip()}")
+        return 0
+
+    if not args.from_tag:
+        print("Usage: bdl alias remove <from_tag> [--source <board>]", file=sys.stderr)
+        return 2
+    if remove_tag_alias(args.from_tag, source=scope):
+        print(f"removed alias [{scope}]: {args.from_tag.strip().lower()}")
+    else:
+        print(f"alias not found [{scope}]: {args.from_tag.strip().lower()}")
     return 0
 
 
@@ -1098,12 +1268,16 @@ async def cmd_migrate_layout(args: argparse.Namespace) -> int:
         plan = migrate.build_plan(out_root)
         result = migrate.apply_plan(plan, dry_run=args.dry_run)
 
+        path_by_resolved = {str(move.source_path.resolve()): str(move.target_path) for move in result.moved}
         path_by_name = {move.source_path.name: str(move.target_path) for move in result.moved}
-        updates = [
-            (uid, path_by_name[Path(file_path).name])
-            for uid, file_path in rows
-            if file_path and Path(file_path).name in path_by_name
-        ]
+        updates: list[tuple[str, str]] = []
+        for uid, file_path in rows:
+            if not file_path:
+                continue
+            p = Path(file_path)
+            target = path_by_resolved.get(str(p.resolve())) or path_by_name.get(p.name)
+            if target is not None:
+                updates.append((uid, target))
         rewritten = 0 if args.dry_run else await db.update_paths(updates)
 
         removed = [] if args.keep_empty else migrate.prune_empty_dirs(out_root, dry_run=args.dry_run)
@@ -1243,8 +1417,6 @@ async def cmd_tags(args: argparse.Namespace) -> int:
         return 0
 
     if args.pick:
-        import subprocess
-
         try:
             proc = subprocess.run(
                 ["fzf", "--multi", "--query", args.prefix or ""],

@@ -9,11 +9,13 @@ TLS/SNI keep the original hostname.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import socket
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiohttp
 from aiohttp.abc import AbstractResolver
@@ -22,14 +24,66 @@ LOG = logging.getLogger(__name__)
 
 DOH_URL = "https://cloudflare-dns.com/dns-query"
 CACHE_TTL = 300.0
-#: A resolver that answers is worth a few seconds of patience; one that is
-#: blackholed (e.g. under a VPN that blocks Cloudflare DoH) is not.
 QUERY_TIMEOUT = 4.0
-#: After this many failures in a row the resolver stops asking for a while.
-#: A filtered network drops DoH packets rather than refusing them, so without
-#: this every hostname in a 12-source run pays the full timeout.
 FAILURE_THRESHOLD = 3
 COOLDOWN = 120.0
+_SOCKS_SCHEMES = frozenset({"socks4", "socks4a", "socks5", "socks5h"})
+_LOCAL_NAMES = frozenset({"localhost", "localhost.localdomain"})
+_SOCKS_WARNED = False
+
+
+def is_socks_proxy(proxy: str | None) -> bool:
+    if not proxy:
+        return False
+    try:
+        return urlsplit(proxy).scheme.lower() in _SOCKS_SCHEMES
+    except ValueError:
+        return False
+
+
+def build_connector(
+    proxy: str | None,
+    resolver: DoHResolver,
+    *,
+    limit: int = 24,
+    limit_per_host: int = 0,
+) -> tuple[aiohttp.BaseConnector, str | None]:
+    """Build an aiohttp connector supporting HTTP and optional SOCKS proxies.
+
+    Returns ``(connector, session_proxy)``. When ``aiohttp-socks`` handles a
+    SOCKS URL, ``session_proxy`` is ``None`` because the connector owns routing.
+    """
+    global _SOCKS_WARNED
+    clean_proxy = proxy or None
+    if is_socks_proxy(clean_proxy):
+        try:
+            from aiohttp_socks import ProxyConnector
+        except ImportError:
+            if not _SOCKS_WARNED:
+                _SOCKS_WARNED = True
+                LOG.warning(
+                    "SOCKS proxy (%s) requires 'aiohttp-socks' (pip install aiohttp-socks); connecting directly",
+                    urlsplit(clean_proxy or "").scheme,
+                )
+            clean_proxy = None
+        else:
+            kwargs: dict[str, Any] = {"limit": limit, "ttl_dns_cache": 300}
+            if limit_per_host > 0:
+                kwargs["limit_per_host"] = limit_per_host
+            return ProxyConnector.from_url(clean_proxy, **kwargs), None
+
+    import sys
+
+    connector_kwargs: dict[str, Any] = {
+        "limit": limit,
+        "ttl_dns_cache": 300,
+        "resolver": resolver,
+    }
+    if limit_per_host > 0:
+        connector_kwargs["limit_per_host"] = limit_per_host
+    if sys.version_info < (3, 12, 7):
+        connector_kwargs["enable_cleanup_closed"] = True
+    return aiohttp.TCPConnector(**connector_kwargs), clean_proxy
 
 
 class DoHResolver(AbstractResolver):
@@ -46,6 +100,7 @@ class DoHResolver(AbstractResolver):
         #: while duplicate lookups for the same CDN host still deduplicate.
         self._host_locks: dict[str, asyncio.Lock] = {}
         self._session: aiohttp.ClientSession | None = None
+        self._session_lock = asyncio.Lock()
         #: Consecutive DoH failures and the time we may ask again. Guarded by
         #: the event loop only: every reader runs on the same loop.
         self._failures = 0
@@ -77,20 +132,49 @@ class DoHResolver(AbstractResolver):
             self._retry_at = time.monotonic() + COOLDOWN
 
     async def _get_session(self) -> aiohttp.ClientSession:
-        if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=QUERY_TIMEOUT),
-                proxy=self._proxy,
-            )
-        return self._session
+        async with self._session_lock:
+            if self._session is None or self._session.closed:
+                proxy = self._proxy
+                connector: aiohttp.BaseConnector | None = None
+                if is_socks_proxy(proxy):
+                    try:
+                        from aiohttp_socks import ProxyConnector
+                    except ImportError:
+                        proxy = None
+                    else:
+                        connector = ProxyConnector.from_url(proxy)
+                        proxy = None
+                self._session = aiohttp.ClientSession(
+                    timeout=aiohttp.ClientTimeout(total=QUERY_TIMEOUT),
+                    connector=connector,
+                    proxy=proxy,
+                )
+            return self._session
 
     async def resolve(self, host: str, port: int = 0, family: int = 0) -> list[dict[str, Any]]:
-        cached = self._cache.get(host)
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            actual = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+            return [{"hostname": host, "host": host, "port": port, "family": actual, "proto": 0, "flags": 0}]
+
+        key = host.lower()
+        if key in _LOCAL_NAMES:
+            addresses = await self._system(host)
+            records = [
+                {"hostname": host, "host": ip_str, "port": port, "family": socket.AF_INET, "proto": 0, "flags": 0}
+                for ip_str in addresses
+            ]
+            return self._adapt(records, host, port, family)
+
+        cached = self._cache.get(key)
         if cached and cached[0] > time.monotonic():
             return self._adapt(cached[1], host, port, family)
 
-        async with self._lock_for(host):
-            cached = self._cache.get(host)
+        async with self._lock_for(key):
+            cached = self._cache.get(key)
             if cached and cached[0] > time.monotonic():
                 return self._adapt(cached[1], host, port, family)
 
@@ -104,7 +188,7 @@ class DoHResolver(AbstractResolver):
                 for ip in addresses
             ]
             if records:
-                self._cache[host] = (time.monotonic() + CACHE_TTL, records)
+                self._cache[key] = (time.monotonic() + CACHE_TTL, records)
             return self._adapt(records, host, port, family)
 
     async def _query(self, host: str) -> list[str]:

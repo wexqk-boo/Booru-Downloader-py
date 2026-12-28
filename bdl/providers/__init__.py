@@ -11,7 +11,7 @@ from urllib.parse import quote_plus
 
 from .. import REPO_SLUG, __version__
 from ..models import Post
-from .base import Provider, ProviderError, _absolute, _to_int
+from .base import Provider, ProviderError, QueryPlan, _absolute, _to_int
 from .client import ProviderClient, ProviderResult
 
 #: Boards whose key is spelled without the dot in their registry name, so
@@ -25,6 +25,14 @@ CREDENTIAL_PREFIXES: dict[str, str] = {
 #: Zerochan asks that a client identify itself with a project name and, for
 #: rate-limit purposes, an account. See https://www.zerochan.net/api.
 ZEROCHAN_USER_AGENT = f"bdl/{__version__} (+https://{REPO_SLUG})"
+
+
+def zerochan_user_agent(username: str = "") -> str:
+    """Build Zerochan User-Agent with optional username (``Project - Username``)."""
+    clean = username.strip()
+    if clean:
+        return f"bdl/{__version__} - {clean} (+https://{REPO_SLUG})"
+    return ZEROCHAN_USER_AGENT
 
 #: e621/e926 require a descriptive User-Agent with project and maintainer info.
 E621_USER_AGENT = f"bdl/{__version__} (by wex1k; https://{REPO_SLUG})"
@@ -50,6 +58,8 @@ BOT_PROVIDERS: dict[str, Provider] = {
         endpoint="https://gelbooru.com/index.php?page=dapi&s=post&q=index&json=1",
         kind="gelbooru",
         auth_style="user_id",
+        max_query_tags=2,
+        max_posts_per_page=100,
     ),
     "xbooru": Provider(
         key="xbooru",
@@ -59,6 +69,7 @@ BOT_PROVIDERS: dict[str, Provider] = {
         endpoint="https://xbooru.com/index.php?page=dapi&s=post&q=index&json=1",
         kind="gelbooru",
         auth_style="none",
+        max_posts_per_page=100,
     ),
     "konachan": Provider(
         key="konachan",
@@ -69,6 +80,8 @@ BOT_PROVIDERS: dict[str, Provider] = {
         kind="moebooru",
         auth_style="login",
         popular_endpoint="https://konachan.com/post/popular_recent.json?period=1w",
+        max_query_tags=6,
+        max_posts_per_page=100,
     ),
     "yandere": Provider(
         key="yandere",
@@ -79,6 +92,8 @@ BOT_PROVIDERS: dict[str, Provider] = {
         kind="moebooru",
         auth_style="login",
         popular_endpoint="https://yande.re/post/popular_recent.json?period=1w",
+        max_query_tags=6,
+        max_posts_per_page=100,
     ),
 }
 
@@ -118,15 +133,37 @@ class E621Provider(Provider):
             kind="gelbooru",
             auth_style="login",
             headers=(("User-Agent", E621_USER_AGENT), ("Accept", "application/json")),
+            max_query_tags=40,
+            max_posts_per_page=320,
         )
 
+    def query_plan(self, tags: str, order: str = "", creds: dict[str, str] | None = None) -> QueryPlan:
+        limit_n = self.effective_max_tags(creds) or 40
+        tokens = tags.split()
+        has_order = any(tok.lower().startswith("order:") for tok in tokens)
+        if order == "top" and not has_order:
+            if len(tokens) < limit_n:
+                return QueryPlan(tags=f"{tags} order:score".strip(), board_sorted=True)
+            return QueryPlan(
+                tags=" ".join(tokens[:limit_n]),
+                client_sort="score",
+                single_page=True,
+                dropped_tags=len(tokens) - limit_n,
+                extra_tag_filter=tuple(tokens[limit_n:]),
+            )
+        if len(tokens) > limit_n:
+            return QueryPlan(
+                tags=" ".join(tokens[:limit_n]),
+                board_sorted=(order == "top" and has_order),
+                dropped_tags=len(tokens) - limit_n,
+                extra_tag_filter=tuple(tokens[limit_n:]),
+            )
+        return QueryPlan(tags=tags, board_sorted=(order == "top" and has_order))
+
     def build_url(self, tags: str, page: int, limit: int, creds: dict[str, str], order: str = "") -> str:
-        query_tags = tags
-        if order == "top":
-            tokens = tags.split()
-            if not any(tok.lower().startswith("order:") for tok in tokens):
-                query_tags = f"{tags} order:score" if tags else "order:score"
-        url = f"{self.endpoint}?tags={quote_plus(query_tags)}&limit={min(max(limit, 1), 320)}&page={max(page, 1)}"
+        plan = self.query_plan(tags, order, creds)
+        clamped_limit = min(max(limit, 1), self.max_posts_per_page)
+        url = f"{self.endpoint}?tags={quote_plus(plan.tags)}&limit={clamped_limit}&page={max(page, 1)}"
         api_key = creds.get("api_key", "").strip()
         login = creds.get("login", "").strip()
         if api_key and login:
@@ -145,15 +182,30 @@ class E621Provider(Provider):
         for item in self.raw_items(payload):
             if not isinstance(item, dict):
                 continue
-            file_info = item.get("file")
-            if not isinstance(file_info, dict):
-                file_info = {}
-            file_url = file_info.get("url") or item.get("file_url")
+
+            # New schema (2026+): files.original / files.meta / files.preview
+            files_obj = item.get("files")
+            if isinstance(files_obj, dict):
+                orig = files_obj.get("original") if isinstance(files_obj.get("original"), dict) else {}
+                meta = files_obj.get("meta") if isinstance(files_obj.get("meta"), dict) else {}
+                prev_obj = files_obj.get("preview") if isinstance(files_obj.get("preview"), dict) else {}
+                raw_file_url = orig.get("url")
+                raw_preview_url = prev_obj.get("url") or prev_obj.get("jpg") or prev_obj.get("webp")
+                width = orig.get("width")
+                height = orig.get("height")
+                file_size = meta.get("size")
+            else:
+                file_info = item.get("file") if isinstance(item.get("file"), dict) else {}
+                raw_file_url = file_info.get("url") or item.get("file_url")
+                preview = item.get("preview")
+                raw_preview_url = preview.get("url") if isinstance(preview, dict) else item.get("preview_url")
+                width = file_info.get("width")
+                height = file_info.get("height")
+                file_size = file_info.get("size")
+
+            file_url = _absolute(self.base_url, raw_file_url)
             if not file_url:
                 continue
-
-            preview = item.get("preview")
-            preview_url = preview.get("url") if isinstance(preview, dict) else item.get("preview_url")
 
             tags_obj = item.get("tags")
             if isinstance(tags_obj, dict):
@@ -163,25 +215,29 @@ class E621Provider(Provider):
                     if isinstance(values, list):
                         flat_tags.extend(str(value) for value in values)
                 tag_tuple = tuple(flat_tags)
+            elif isinstance(tags_obj, list):
+                tag_tuple = tuple(str(value) for value in tags_obj if value)
             else:
                 tag_tuple = tuple(str(tags_obj or "").split())
 
             score = item.get("score")
+            if score is None and isinstance(item.get("stats"), dict):
+                score = item["stats"].get("score")
             if isinstance(score, dict):
                 score = score.get("total")
 
             posts.append(
                 Post(
-                    id=str(item.get("id", "") or ""),
+                    id=str(item.get("id", "") or file_url),
                     source=self.key,
-                    file_url=_absolute(self.base_url, file_url),
-                    preview_url=_absolute(self.base_url, preview_url),
+                    file_url=file_url,
+                    preview_url=_absolute(self.base_url, raw_preview_url),
                     tags=tag_tuple,
                     rating=(str(item.get("rating") or "") or None),
-                    width=_to_int(file_info.get("width")),
-                    height=_to_int(file_info.get("height")),
+                    width=_to_int(width),
+                    height=_to_int(height),
                     score=_to_int(score),
-                    file_size=_to_int(file_info.get("size")),
+                    file_size=_to_int(file_size),
                 )
             )
         return posts
@@ -206,8 +262,10 @@ PROVIDERS["danbooru"] = Provider(
     base_url="https://danbooru.donmai.us",
     endpoint="https://danbooru.donmai.us/posts.json",
     kind="danbooru",
-    # Anonymous search works; a login lifts the 2-tag limit and raises rate limits.
+    # Anonymous/Member search is capped at 2 tags (Gold = 6 via DANBOORU_MAX_TAGS).
     auth_style="login",
+    max_query_tags=2,
+    max_posts_per_page=200,
 )
 PROVIDERS["tbib"] = TBIB
 PROVIDERS["e621"] = E621Provider()
@@ -227,6 +285,8 @@ PROVIDERS["konachan.net"] = Provider(
     kind="moebooru",
     auth_style="login",
     popular_endpoint="https://konachan.net/post/popular_recent.json?period=1w",
+    max_query_tags=6,
+    max_posts_per_page=100,
 )
 PROVIDERS["sakugabooru"] = Provider(
     key="sakugabooru",
@@ -237,6 +297,8 @@ PROVIDERS["sakugabooru"] = Provider(
     kind="moebooru",
     auth_style="login",
     popular_endpoint="https://www.sakugabooru.com/post/popular_recent.json?period=1w",
+    max_query_tags=6,
+    max_posts_per_page=100,
 )
 PROVIDERS["zerochan"] = Provider(
     key="zerochan",
@@ -254,6 +316,8 @@ PROVIDERS["zerochan"] = Provider(
         ("Accept", "application/json, text/plain, */*"),
         ("Referer", "https://www.zerochan.net/"),
     ),
+    max_query_tags=3,
+    max_posts_per_page=100,
 )
 
 ALL = "all"
@@ -304,4 +368,5 @@ __all__ = [
     "CliProviderClient",
     "E621Provider",
     "resolve_sources",
+    "zerochan_user_agent",
 ]

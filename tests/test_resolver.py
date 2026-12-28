@@ -53,6 +53,9 @@ class _Session:
                 return response
         return self.default
 
+    async def close(self) -> None:
+        self.closed = True
+
 
 class _Settings:
     def __init__(self, creds: dict[str, dict[str, str]] | None = None, proxy: str = "") -> None:
@@ -63,11 +66,18 @@ class _Settings:
         return self._creds.get(provider, {})
 
 
-def _run(coro):
-    """Run one coroutine to completion (the suite drives asyncio directly)."""
+def _run(coro, *closables):
+    """Run one coroutine to completion, closing any TagCache/TagResolver afterwards."""
     import asyncio
 
-    return asyncio.run(coro)
+    async def _wrapped():
+        try:
+            return await coro
+        finally:
+            for item in closables:
+                await item.close()
+
+    return asyncio.run(_wrapped())
 
 
 def _resolver(session: _Session, tmp_path: Path, settings: _Settings | None = None) -> R.TagResolver:
@@ -161,14 +171,14 @@ def test_cross_engine_maps_1girl_to_zerochan_solo(tmp_path: Path, monkeypatch: p
         return None
 
     monkeypatch.setattr(resolver, "_zerochan_tag", no_such_tag)
-    item = _run(resolver.resolve_tag("zerochan", "1girl"))
+    item = _run(resolver.resolve_tag("zerochan", "1girl"), resolver)
     assert (item.resolved, item.how) == ("Solo", "cross-engine")
 
 
 def test_cross_engine_maps_1girl_to_e621_female(tmp_path: Path) -> None:
     session = _Session(default=_Response("[]"))
     resolver = _resolver(session, tmp_path)
-    item = _run(resolver.resolve_tag("e621", "1girl"))
+    item = _run(resolver.resolve_tag("e621", "1girl"), resolver)
     assert (item.resolved, item.how) == ("female", "cross-engine")
 
 
@@ -176,7 +186,7 @@ def test_meta_tags_are_passed_through_untouched(tmp_path: Path) -> None:
     session = _Session(default=_Response("[]"))
     resolver = _resolver(session, tmp_path)
     for tag in ("rating:safe", "order:score", "score:>10"):
-        item = _run(resolver.resolve_tag("konachan", tag))
+        item = _run(resolver.resolve_tag("konachan", tag), resolver)
         assert (item.resolved, item.how) == (tag, "unchanged")
     assert session.urls == []  # a meta tag is never asked about
 
@@ -184,7 +194,7 @@ def test_meta_tags_are_passed_through_untouched(tmp_path: Path) -> None:
 def test_a_tag_the_board_lacks_is_reported_not_dropped(tmp_path: Path) -> None:
     session = _Session(default=_Response("[]"))
     resolver = _resolver(session, tmp_path)
-    item = _run(resolver.resolve_tag("yandere", "zzznope"))
+    item = _run(resolver.resolve_tag("yandere", "zzznope"), resolver)
     assert item.resolved == ""
     assert item.how == "missing"
     assert not item.ok
@@ -194,7 +204,7 @@ def test_an_unreachable_board_leaves_the_tag_as_typed(tmp_path: Path) -> None:
     """The tag must reach the search even if the tag API did not answer."""
     session = _Session(default=_Response("", status=500))
     resolver = _resolver(session, tmp_path)
-    item = _run(resolver.resolve_tag("konachan", "cat"))
+    item = _run(resolver.resolve_tag("konachan", "cat"), resolver)
     assert (item.resolved, item.how) == ("cat", "unknown")
     assert item.unknown
 
@@ -209,7 +219,7 @@ def test_resolve_keeps_reports_and_rebuilds_the_tag_string(tmp_path: Path) -> No
     session = _Session(default=_Response(body))
     resolver = _resolver(session, tmp_path)
 
-    resolution = _run(resolver.resolve("e621", "1girl solo zzznope"))
+    resolution = _run(resolver.resolve("e621", "1girl solo zzznope"), resolver)
     # 1girl is not an e621 tag, so the mapping table answers "female"; solo is
     # the board's own; zzznope is dropped and reported.
     assert resolution.tags == "female solo"
@@ -226,7 +236,7 @@ def test_resolve_keeps_reports_and_rebuilds_the_tag_string(tmp_path: Path) -> No
 def test_missing_excludes_tags_that_were_never_answered_for(tmp_path: Path) -> None:
     session = _Session(default=_Response("", status=500))
     resolver = _resolver(session, tmp_path)
-    resolution = _run(resolver.resolve("konachan", "cat"))
+    resolution = _run(resolver.resolve("konachan", "cat"), resolver)
     assert resolution.missing == []
     assert resolution.items[0].unknown
 
@@ -243,11 +253,14 @@ def test_a_resolved_tag_is_cached_per_board(tmp_path: Path) -> None:
     resolver = R.TagResolver(_Settings(), cache=cache)
     resolver._session = session
 
-    first = _run(resolver.resolve_tag("konachan", "cat"))
-    assert first.resolved == "cat"
-    asked = len(session.urls)
+    async def scenario():
+        first = await resolver.resolve_tag("konachan", "cat")
+        asked = len(session.urls)
+        second = await resolver.resolve_tag("konachan", "cat")
+        return first, asked, second
 
-    second = _run(resolver.resolve_tag("konachan", "cat"))
+    first, asked, second = _run(scenario(), resolver)
+    assert first.resolved == "cat"
     assert second.resolved == "cat"
     assert len(session.urls) == asked  # answered from the cache
 
@@ -258,9 +271,13 @@ def test_a_dead_tag_is_cached_so_it_is_not_asked_twice(tmp_path: Path) -> None:
     resolver = R.TagResolver(_Settings(), cache=cache)
     resolver._session = session
 
-    _run(resolver.resolve_tag("yandere", "zzznope"))
-    asked = len(session.urls)
-    _run(resolver.resolve_tag("yandere", "zzznope"))
+    async def scenario():
+        await resolver.resolve_tag("yandere", "zzznope")
+        asked = len(session.urls)
+        await resolver.resolve_tag("yandere", "zzznope")
+        return asked
+
+    asked = _run(scenario(), resolver)
     assert len(session.urls) == asked
 
 
@@ -271,25 +288,37 @@ def test_an_unreachable_board_is_not_cached(tmp_path: Path) -> None:
     resolver = R.TagResolver(_Settings(), cache=cache)
     resolver._session = session
 
-    _run(resolver.resolve_tag("konachan", "cat"))
-    assert _run(cache.get("konachan", "cat")) is None
+    async def scenario():
+        await resolver.resolve_tag("konachan", "cat")
+        cached = await cache.get("konachan", "cat")
+        session.default = _Response('[{"name": "cat", "count": 5}]')
+        recovered = await resolver.resolve_tag("konachan", "cat")
+        return cached, recovered
 
-    # Once the board answers, the tag resolves normally.
-    session.default = _Response('[{"name": "cat", "count": 5}]')
-    assert _run(resolver.resolve_tag("konachan", "cat")).resolved == "cat"
+    cached, recovered = _run(scenario(), resolver)
+    assert cached is None
+    assert recovered.resolved == "cat"
 
 
 def test_the_cache_honours_its_ttl(tmp_path: Path) -> None:
     cache = R.TagCache(tmp_path / "tags.sqlite3", ttl=-1.0)  # already expired
-    _run(cache.put("konachan", "cat", "cat", "board"))
-    assert _run(cache.get("konachan", "cat")) is None
+
+    async def scenario():
+        await cache.put("konachan", "cat", "cat", "board")
+        return await cache.get("konachan", "cat")
+
+    assert _run(scenario(), cache) is None
 
 
 def test_cache_clear_forgets_everything(tmp_path: Path) -> None:
     cache = R.TagCache(tmp_path / "tags.sqlite3")
-    _run(cache.put("konachan", "cat", "cat", "board"))
-    _run(cache.clear())
-    assert _run(cache.get("konachan", "cat")) is None
+
+    async def scenario():
+        await cache.put("konachan", "cat", "cat", "board")
+        await cache.clear()
+        return await cache.get("konachan", "cat")
+
+    assert _run(scenario(), cache) is None
 
 
 def test_resolve_for_providers_answers_each_board_separately(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

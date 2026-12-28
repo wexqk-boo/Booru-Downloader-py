@@ -16,8 +16,8 @@ from bdl.providers.client import ProviderClient
 from bdl.tags import store
 
 
-def test_version_is_2_3_0() -> None:
-    assert __version__ == "2.3.0"
+def test_version_is_2_3_1() -> None:
+    assert __version__ == "2.3.1"
 
 
 def test_sync_wallctl_flag_parsed_on_dl_and_sync() -> None:

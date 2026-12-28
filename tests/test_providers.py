@@ -190,13 +190,16 @@ def test_moebooru_keeps_the_order_tag_only_when_a_slot_is_free() -> None:
 
 
 def test_moebooru_moves_rating_into_a_local_filter() -> None:
-    """`rating:` costs a tag slot, so it is enforced after the response."""
+    """`rating:` stays on the server when slots are free, and drops to local filter when full."""
     provider = PROVIDERS["konachan"]
-    plan = provider.query_plan("miku solo rating:safe", "top")
-    assert "rating:" not in plan.tags
-    assert plan.rating_filter == frozenset({"safe"})
-    # A query with room left keeps the sorting tag alongside the local filter.
-    assert plan.tags == "miku solo order:score"
+    roomy = provider.query_plan("miku solo rating:safe", "top")
+    assert roomy.rating_filter == frozenset({"safe"})
+    assert roomy.tags == "miku solo rating:safe order:score"
+
+    full = provider.query_plan("a b c d e f rating:safe", "top")
+    assert "rating:" not in full.tags
+    assert full.rating_filter == frozenset({"safe"})
+    assert full.tags == "a b c d e f"
 
 
 def test_moebooru_rating_filter_matches_every_spelling() -> None:
@@ -259,14 +262,19 @@ def test_a_board_error_object_becomes_its_own_reason() -> None:
 
 
 def test_gelbooru_order_meta_tag_is_no_longer_sent() -> None:
-    """`order:score` on a gelbooru board returns an empty body, not results."""
-    for key in ("xbooru", "safebooru", "gelbooru"):
-        url = PROVIDERS[key].build_url("cat", 1, 50, {}, "top")
+    """`order:score` and `&sort=score:desc` are ignored on Gelbooru DAPI; use `sort:score:desc` tag."""
+    for key in ("xbooru", "safebooru", "gelbooru", "rule34", "tbib"):
+        creds = {"api_key": "k", "user_id": "1"} if key == "gelbooru" else {}
+        url = PROVIDERS[key].build_url("cat", 1, 50, creds, "top")
         assert "order" not in url.split("tags=")[1].split("&")[0]
-        if key == "xbooru":
-            assert "sort%3Ascore" in url
-        else:
-            assert "sort=score" in url
+        assert "sort=" not in url
+        assert "sort%3Ascore%3Adesc" in url
+
+    # Anonymous Gelbooru (max 2 tags): 2 tags fill the budget, so sort client-side.
+    anon_plan = PROVIDERS["gelbooru"].query_plan("1girl solo", "top", {})
+    assert anon_plan.client_sort == "score"
+    assert anon_plan.single_page is True
+    assert "sort:score:desc" not in anon_plan.tags
 
 
 def _stub_session(body: str, status: int = 200):

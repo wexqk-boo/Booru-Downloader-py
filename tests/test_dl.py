@@ -61,9 +61,10 @@ def test_yandere_build_url_moebooru_no_auth() -> None:
 
 def test_yandere_build_url_adds_credentials() -> None:
     provider = PROVIDERS["yandere"]
-    url = provider.build_url("miku", 1, 5, {"login": "alice", "api_key": "KEY"})
+    sha1 = "a" * 40
+    url = provider.build_url("miku", 1, 5, {"login": "alice", "api_key": sha1})
     assert "login=alice" in url
-    assert "api_key=KEY" in url
+    assert f"password_hash={sha1}" in url
 
 
 def test_yandere_parse_moebooru() -> None:
@@ -148,7 +149,7 @@ def test_danbooru_build_url() -> None:
     url = provider.build_url("miku", 1, 100, {})
     assert url == "https://danbooru.donmai.us/posts.json?tags=miku&limit=100&page=1"
     assert provider.build_url("miku", 2, 20, {}).endswith("page=2")
-    assert "order%3Ascore" in provider.build_url("miku", 1, 100, {}, order="top")
+    assert "order%3Arank" in provider.build_url("miku", 1, 100, {}, order="top")
     authed = provider.build_url("miku", 1, 100, {"login": "u", "api_key": "k"})
     assert "login=u" in authed and "api_key=k" in authed
 
@@ -1752,9 +1753,11 @@ def test_moebooru_popular_endpoint_is_the_bare_top() -> None:
     assert konachan.popular_endpoint == "https://konachan.com/post/popular_recent.json?period=1w"
     assert PROVIDERS["yandere"].popular_endpoint.endswith("/post/popular_recent.json?period=1w")
     assert konachan.popular_url({}) == konachan.popular_endpoint
-    # Keys, when configured, are appended to the listing as well.
-    signed = konachan.popular_url({"login": "alice", "api_key": "KEY"})
-    assert "login=alice" in signed and "api_key=KEY" in signed
+    # Moebooru only sends password_hash when a valid 40-char hex SHA-1 hash is configured.
+    assert konachan.popular_url({"login": "alice", "api_key": "NOT_SHA1"}) == konachan.popular_endpoint
+    sha1 = "a" * 40
+    signed = konachan.popular_url({"login": "alice", "api_key": sha1})
+    assert "login=alice" in signed and f"password_hash={sha1}" in signed
     # Non-Moebooru boards are not touched by any of this.
     assert PROVIDERS["gelbooru"].popular_endpoint == ""
 
@@ -1840,7 +1843,8 @@ def test_a_tag_the_board_does_not_serve_still_gets_the_weekly_listing() -> None:
 
     assert asyncio.run(scenario()) == [42]
     assert "order%3Ascore" in urls[0]  # the tagged search goes first
-    assert urls[1].startswith("https://konachan.com/post/popular_recent.json")  # then the listing
+    assert "popular_recent.json" not in urls[1]  # never falls back to unrelated weekly listing
+    assert "order%3Ascore" not in urls[1]  # retries the same tag without order:score
 
 
 def test_a_newest_search_is_never_quietly_served_the_weekly_listing() -> None:
@@ -1966,3 +1970,104 @@ def test_restore_blocking_sets_the_flag_on_a_real_stream(tmp_path) -> None:
         # A regular file is always blocking; the point is that the call is made
         # and the stream is flushed rather than raising.
         assert os.get_blocking(handle.fileno()) is True
+
+
+def test_gif_layout_before_wallpapers_and_avatars(tmp_path) -> None:
+    from bdl.media import layout_paths, media_kind, media_subdir
+    from bdl.models import Post
+
+    assert media_subdir(".gif") == "gifs"
+    assert media_subdir(".GIF") == "gifs"
+
+    # Even with 16:9 or 1:1 dimensions, .gif must never be classified as wallpaper/avatar
+    gif_post = Post(
+        id="100",
+        source="danbooru",
+        file_url="https://example.com/anim.gif",
+        rating="safe",
+        width=1920,
+        height=1080,
+    )
+    assert media_kind(gif_post, (1.5, 1.8), ".gif") == ""
+    assert media_kind(gif_post, (0.6, 1.05)) == ""
+
+    for raw_rating, expected_bucket in [("s", "safe"), ("q", "suggestive"), ("e", "nsfw")]:
+        media_dir, sidecar_dir = layout_paths(tmp_path, raw_rating, ".gif", kind="wallpapers")
+        assert media_dir == tmp_path / "gifs" / expected_bucket
+        assert sidecar_dir == tmp_path / "gifs" / expected_bucket / "json"
+
+
+def test_migrate_layout_relocates_gifs_from_existing_and_old_dirs(tmp_path) -> None:
+    from bdl.migrate import apply_plan, build_plan
+
+    (tmp_path / "wallpapers" / "safe").mkdir(parents=True)
+    (tmp_path / "wallpapers" / "safe" / "a.gif").write_bytes(b"GIF89a")
+    (tmp_path / "avatars" / "suggestive").mkdir(parents=True)
+    (tmp_path / "avatars" / "suggestive" / "b.gif").write_bytes(b"GIF89a")
+    (tmp_path / "nsfw").mkdir(parents=True)
+    (tmp_path / "nsfw" / "c.gif").write_bytes(b"GIF89a")
+    (tmp_path / "danbooru" / "safe").mkdir(parents=True)
+    (tmp_path / "danbooru" / "safe" / "d.gif").write_bytes(b"GIF89a")
+    # Already in gifs/safe — must be left alone
+    (tmp_path / "gifs" / "safe").mkdir(parents=True)
+    (tmp_path / "gifs" / "safe" / "keep.gif").write_bytes(b"GIF89a")
+
+    plan = build_plan(tmp_path)
+    result = apply_plan(plan)
+
+    assert result.moved_count == 4
+    assert (tmp_path / "gifs" / "safe" / "a.gif").is_file()
+    assert (tmp_path / "gifs" / "suggestive" / "b.gif").is_file()
+    assert (tmp_path / "gifs" / "nsfw" / "c.gif").is_file()
+    assert (tmp_path / "gifs" / "safe" / "d.gif").is_file()
+    assert (tmp_path / "gifs" / "safe" / "keep.gif").is_file()
+
+
+def test_cross_engine_tag_mappings_for_xbooru_and_konachan() -> None:
+    from bdl.tags.resolver import CROSS_ENGINE
+
+    assert CROSS_ENGINE["feet"]["konachan"] == "barefoot"
+    assert CROSS_ENGINE["feet"]["konachan.net"] == "barefoot"
+    assert CROSS_ENGINE["feet"]["xbooru"] == "foot"
+    assert CROSS_ENGINE["thighhighs"]["xbooru"] == "thigh_highs"
+    assert CROSS_ENGINE["cat_ears"]["konachan"] == "nekomimi"
+    assert CROSS_ENGINE["school_uniform"]["konachan"] == "seifuku"
+    assert CROSS_ENGINE["large_breasts"]["konachan"] == "oppai"
+    assert CROSS_ENGINE["large_breasts"]["xbooru"] == "big_boobs"
+    assert CROSS_ENGINE["video"]["konachan"] == "animated"
+
+
+def test_popular_endpoint_error_falls_back_cleanly() -> None:
+    from bdl.providers.base import ProviderError
+    from bdl.providers.client import ProviderClient
+
+    urls: list[str] = []
+
+    class _Settings:
+        cache_ttl = 0.0
+        max_cache_entries = 8
+
+        def credentials_for(self, key: str) -> dict[str, str]:
+            return {}
+
+    class _Client(ProviderClient):
+        async def _fetch_json(self, url: str, provider) -> object:  # type: ignore[override]
+            urls.append(url)
+            if "popular_recent" in url:
+                raise ProviderError("HTTP 404")
+            return [
+                {"id": 1, "tags": "art", "file_url": "/image/1.png", "score": 3},
+                {"id": 2, "tags": "art", "file_url": "/image/2.png", "score": 10},
+            ]
+
+    async def scenario() -> list[int]:
+        client = _Client(_Settings())  # type: ignore[arg-type]
+        result = await client.search_provider(PROVIDERS["sakugabooru"], "sakugabooru", "", 1, 10, "top")
+        return [p.score for p in result.posts]
+
+    assert asyncio.run(scenario()) == [10, 3]
+    assert "popular_recent" in urls[0]
+    assert "order%3Ascore" in urls[1]
+
+
+

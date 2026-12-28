@@ -17,6 +17,7 @@ import sys
 import time
 from collections.abc import Iterable
 from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -34,17 +35,18 @@ from .config import DEFAULT_CONCURRENCY
 from .db import Database
 from .filters import AI_ART_TAGS, EXPLICIT_CONTENT_TAGS, aspect_state, blacklist_hits
 from .media import SIDECAR_DIR, VIDEO_EXTENSIONS, media_kind, media_paths, media_subdir, rating_bucket
-from .meta import ext_for_file_url, filename_for, write_sidecar
+from .meta import ext_for_file_url, ext_from_content_type, filename_for, write_sidecar
 from .models import Post
-from .net.doh import DoHResolver
+from .net.doh import DoHResolver, build_connector
 from .perceptual import is_duplicate, phash_of_file
-from .providers import Provider, ProviderClient
+from .providers import E621_USER_AGENT, Provider, ProviderClient, ProviderError, zerochan_user_agent
 
 LOG = logging.getLogger(__name__)
 
 CHUNK_SIZE = 128 * 1024
 BUFFER_SIZE = 2 * 1024 * 1024
 MAX_ATTEMPTS = 3
+MAX_429_ATTEMPTS = 5
 BATCH_SIZE = 20
 
 #: Adaptive pool tuning. Tuned so a 100 Mbit/s line (~11-12 MiB/s) actively
@@ -64,6 +66,8 @@ COOLDOWN = 20.0
 ADAPTIVE_HEADROOM = 2.5
 #: Absolute ceiling, matching the config's own cap.
 MAX_POOL = 20
+
+_ACTIVE_PARTS: ContextVar[set[Path] | None] = ContextVar("bdl_active_parts", default=None)
 
 DOWNLOADED = "downloaded"
 SKIPPED = "skipped"
@@ -170,7 +174,7 @@ class _TransferDisplay(Progress):
     """Progress that draws every row as one hard-clipped line."""
 
     def __init__(self) -> None:
-        super().__init__()
+        super().__init__(transient=True)
         self.total_bytes = 0
         self.speed = 0.0
         self.planned_bytes = 0
@@ -368,6 +372,8 @@ class TransferProgress:
         duplicates: int = 0,
         blocked: int = 0,
     ) -> None:
+        if self._agg_task is None:
+            return
         self._refresh_speed()
         counts = f"+{downloaded} ={skipped} x{failed}"
         if duplicates:
@@ -375,7 +381,7 @@ class TransferProgress:
         if blocked:
             counts += f" !{blocked}"
         self._progress.update(
-            self._agg_task,  # type: ignore[arg-type]
+            self._agg_task,
             completed=processed,
             counts=counts,
             dl=downloaded,
@@ -434,11 +440,12 @@ class AdaptivePool:
         self._in_flight = 0
         self._cond = asyncio.Condition()
         self._host_used: dict[str, int] = {}
-        self._host_cap: dict[str, int] = {
+        self._base_host_cap: dict[str, int] = {
             "static.zerochan.net": 2,
             "s3.zerochan.net": 2,
             "www.zerochan.net": 2,
         }
+        self._host_cap: dict[str, int] = {}
         self._penalised: dict[str, float] = {}
 
     @staticmethod
@@ -456,8 +463,17 @@ class AdaptivePool:
     def in_flight(self) -> int:
         return self._in_flight
 
+    def _base_cap_for(self, host: str) -> int:
+        if host in self._base_host_cap:
+            return self._base_host_cap[host]
+        if host == "zerochan.net" or host.endswith(".zerochan.net"):
+            return 2
+        return self._limit
+
     def host_cap(self, host: str) -> int:
-        return min(self._limit, self._host_cap.get(host, self._limit))
+        base = self._base_cap_for(host)
+        dynamic = self._host_cap.get(host, self._limit)
+        return min(self._limit, base, dynamic)
 
     def penalised(self, host: str, now: float | None = None) -> bool:
         until = self._penalised.get(host)
@@ -476,12 +492,13 @@ class AdaptivePool:
         if self.penalised(host):
             return False
         current = self._host_cap.get(host)
-        if current is None or current >= self._limit:
+        ceiling = min(self._limit, self._base_cap_for(host))
+        if current is None or current >= ceiling:
             self._host_cap.pop(host, None)
             self._penalised.pop(host, None)
             return False
-        self._host_cap[host] = min(self._limit, current + max(1, step))
-        if self._host_cap[host] >= self._limit:
+        self._host_cap[host] = min(ceiling, current + max(1, step))
+        if self._host_cap[host] >= ceiling:
             self._host_cap.pop(host, None)
             self._penalised.pop(host, None)
         return True
@@ -574,6 +591,7 @@ class Downloader:
         progress: bool = False,
         dedup: bool = True,
         preview: bool = False,
+        zerochan_username: str = "",
     ) -> None:
         self._db = db
         self._out_root = out_root
@@ -586,6 +604,7 @@ class Downloader:
         )
         self._window_bytes = 0
         self._window_start = time.monotonic()
+        self._failure_count = 0
         self._media_timeout = media_timeout
         self._proxy = proxy or None
         self._force = force
@@ -601,6 +620,7 @@ class Downloader:
         self._progress_enabled = progress
         self._dedup = dedup
         self._preview = preview
+        self._zerochan_username = zerochan_username.strip()
         self._preview_paths: list[Path] = []
         self._phashes: list[tuple[str, str]] | None = None
         self._phash_lock = asyncio.Lock()
@@ -611,17 +631,12 @@ class Downloader:
     async def open(self) -> None:
         if self._session is not None and not self._session.closed:
             return
+        connector, session_proxy = build_connector(self._proxy, self._resolver, limit=48, limit_per_host=20)
         self._session = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=self._media_timeout, connect=10, sock_read=90),
-            connector=aiohttp.TCPConnector(
-                limit=48,
-                limit_per_host=20,
-                ttl_dns_cache=300,
-                enable_cleanup_closed=True,
-                resolver=self._resolver,
-            ),
+            connector=connector,
             headers={"User-Agent": USER_AGENT, "Accept": "*/*"},
-            proxy=self._proxy,
+            proxy=session_proxy,
         )
 
     async def close(self) -> None:
@@ -752,15 +767,54 @@ class Downloader:
         except (OSError, ValueError) as exc:
             LOG.debug("previews failed: %s", exc)
 
+    async def _curl_cffi_download(
+        self,
+        url: str,
+        headers: dict[str, str],
+        tmp_path: Path,
+        digest: hashlib._Hash | None,
+    ) -> tuple[int, int, str] | None:
+        """Optional media download fallback via ``curl_cffi`` on HTTP 403.
+
+        Returns ``(status, written_bytes, content_type)`` or ``None`` if unavailable.
+        """
+        try:
+            from curl_cffi.requests import AsyncSession
+        except ImportError:
+            return None
+        proxies = {"http": self._proxy, "https": self._proxy} if self._proxy else None
+        try:
+            async with AsyncSession(impersonate="chrome", timeout=min(self._media_timeout, 120.0)) as session:
+                resp = await session.get(url, headers=headers, proxies=proxies)
+                status = int(resp.status_code)
+                content_type = str(resp.headers.get("content-type") or resp.headers.get("Content-Type") or "")
+                if status >= 400:
+                    return status, 0, content_type
+                content = resp.content or b""
+                if self._max_bytes is not None and len(content) > self._max_bytes:
+                    return status, len(content), content_type
+                if digest is not None:
+                    digest.update(content)
+                await asyncio.to_thread(tmp_path.write_bytes, content)
+                self._window_bytes += len(content)
+                return status, len(content), content_type
+        except Exception as exc:
+            LOG.debug("curl_cffi media fallback failed for %s: %s", url, exc)
+            await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
+            return None
+
     async def download_post(
         self,
         provider: Provider,
         post: Post,
         *,
         bar: TransferProgress | None = None,
+        active_parts: set[Path] | None = None,
     ) -> tuple[str, str | None, tuple | None]:
         """Download one post; returns ``(status, error, metadata_row)``."""
         active_bar = bar if bar is not None else self._bar
+        if active_parts is None:
+            active_parts = _ACTIVE_PARTS.get()
         ext = ext_for_file_url(post.file_url) or ".bin"
         filename = filename_for(post, ext)
         media_dir, sidecar_dir = media_paths(
@@ -780,105 +834,182 @@ class Downloader:
         if provider.key == "xbooru":
             headers = dict(XBOORU_HEADERS)
             headers["Referer"] = f"{provider.base_url.rstrip('/')}/"
+        elif provider.key == "zerochan":
+            headers["User-Agent"] = zerochan_user_agent(self._zerochan_username)
+        elif provider.key in ("e621", "e926"):
+            headers["User-Agent"] = E621_USER_AGENT
         last_error: Exception | None = None
-        host = AdaptivePool.host_key(post.file_url)
         candidates = (post.file_url, *post.alternate_urls)
         cand_index = 0
         attempt = 0
+        rate_attempts = 0
         size = 0
         digest: hashlib._Hash | None = None
         transferred = False
 
-        while attempt < MAX_ATTEMPTS:
+        while attempt < MAX_ATTEMPTS and rate_attempts < MAX_429_ATTEMPTS:
             url = candidates[cand_index]
+            host = AdaptivePool.host_key(url)
+            retry_pause: float | None = None
             try:
                 async with self._pool_guard(host), self._session.get(url, headers=headers) as resp:  # type: ignore[union-attr]
                     if resp.status == 429:
-                        pause = _retry_after(resp.headers.get("Retry-After"))
+                        retry_pause = _retry_after(resp.headers.get("Retry-After"), rate_attempts)
                         cap = self._pool.penalise(host)
                         LOG.debug(
                             "%s: rate limited, backing off to %d parallel and sleeping %.1fs",
-                            host or post.file_url,
+                            host or url,
                             cap,
-                            pause,
+                            retry_pause,
                         )
-                        await asyncio.sleep(pause)
-                        continue
-                    if resp.status == 404:
+                    elif resp.status == 404:
                         cand_index += 1
                         if cand_index < len(candidates):
                             continue
                         return FAILED, "404 — removed from the board", None
-                    if resp.status >= 500:
+                    elif resp.status >= 500:
                         raise _RetryableError(f"HTTP {resp.status}")
-                    if resp.status in (401, 403):
+                    elif resp.status == 403:
+                        digest = hashlib.sha256() if self._checksum else None
+                        if active_parts is not None:
+                            active_parts.add(tmp_path)
+                        cffi = await self._curl_cffi_download(url, headers, tmp_path, digest)
+                        if cffi is None or cffi[0] >= 400:
+                            if active_parts is not None:
+                                active_parts.discard(tmp_path)
+                            await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
+                            return BLOCKED, f"HTTP {resp.status}", None
+                        _c_status, size, c_type = cffi
+                        chosen_ext = ext_for_file_url(url) or ".bin"
+                        if chosen_ext == ".bin":
+                            chosen_ext = ext_from_content_type(c_type, fallback=".bin")
+                        if chosen_ext != ext:
+                            ext = chosen_ext
+                            filename = filename_for(post, ext)
+                            media_dir, sidecar_dir = media_paths(
+                                self._out_root, provider.key, post, ext, kind=media_kind(post, self._aspect_range, ext)
+                            )
+                            new_final = media_dir / filename
+                            new_tmp = media_dir / f".{filename}.part"
+                            if await self._already_have(post, new_final):
+                                if active_parts is not None:
+                                    active_parts.discard(tmp_path)
+                                await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
+                                return SKIPPED, None, None
+                            media_dir.mkdir(parents=True, exist_ok=True)
+                            if self._sidecar:
+                                sidecar_dir.mkdir(parents=True, exist_ok=True)
+                            if tmp_path != new_tmp and tmp_path.is_file():
+                                await asyncio.to_thread(os.replace, tmp_path, new_tmp)
+                                if active_parts is not None:
+                                    active_parts.discard(tmp_path)
+                                    active_parts.add(new_tmp)
+                            final_path, tmp_path = new_final, new_tmp
+                        transferred = True
+                        break
+                    elif resp.status == 401:
                         return BLOCKED, f"HTTP {resp.status}", None
-                    if resp.status >= 400:
+                    elif resp.status >= 400:
                         return FAILED, f"HTTP {resp.status}", None
+                    else:
+                        chosen_ext = ext_for_file_url(url) or ".bin"
+                        if chosen_ext == ".bin":
+                            chosen_ext = ext_from_content_type(resp.headers.get("Content-Type", ""), fallback=".bin")
+                        if chosen_ext != ext:
+                            ext = chosen_ext
+                            filename = filename_for(post, ext)
+                            media_dir, sidecar_dir = media_paths(
+                                self._out_root, provider.key, post, ext, kind=media_kind(post, self._aspect_range, ext)
+                            )
+                            final_path = media_dir / filename
+                            tmp_path = media_dir / f".{filename}.part"
+                            if await self._already_have(post, final_path):
+                                return SKIPPED, None, None
+                            media_dir.mkdir(parents=True, exist_ok=True)
+                            if self._sidecar:
+                                sidecar_dir.mkdir(parents=True, exist_ok=True)
 
-                    chosen_ext = ext_for_file_url(url) or ".bin"
-                    if chosen_ext != ext:
-                        ext = chosen_ext
-                        filename = filename_for(post, ext)
-                        media_dir, sidecar_dir = media_paths(
-                            self._out_root, provider.key, post, ext, kind=media_kind(post, self._aspect_range, ext)
+                        length = resp.content_length
+                        if self._max_bytes is not None and length is not None and length > self._max_bytes:
+                            return FAILED, f"exceeds --max-size-mb ({length} bytes)", None
+
+                        progress_task = (
+                            active_bar.begin_file(f"{filename}", resp.content_length) if active_bar is not None else None
                         )
-                        final_path = media_dir / filename
-                        tmp_path = media_dir / f".{filename}.part"
-                        media_dir.mkdir(parents=True, exist_ok=True)
-                        if self._sidecar:
-                            sidecar_dir.mkdir(parents=True, exist_ok=True)
-
-                    length = resp.content_length
-                    if self._max_bytes is not None and length is not None and length > self._max_bytes:
-                        return FAILED, f"exceeds --max-size-mb ({length} bytes)", None
-
-                    progress_task = (
-                        active_bar.begin_file(f"{filename}", resp.content_length) if active_bar is not None else None
-                    )
-                    digest = hashlib.sha256() if self._checksum else None
-                    try:
-                        size = await self._stream_to_file(resp, tmp_path, digest, active_bar, progress_task)
-                    except BaseException:
-                        await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
-                        raise
-                    finally:
-                        if progress_task is not None and active_bar is not None:
-                            active_bar.finish_file(progress_task)
-                    transferred = True
-                    break
+                        digest = hashlib.sha256() if self._checksum else None
+                        if active_parts is not None:
+                            active_parts.add(tmp_path)
+                        try:
+                            size = await self._stream_to_file(resp, tmp_path, digest, active_bar, progress_task)
+                        except BaseException:
+                            if active_parts is not None:
+                                active_parts.discard(tmp_path)
+                            await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
+                            raise
+                        finally:
+                            if progress_task is not None and active_bar is not None:
+                                active_bar.finish_file(progress_task)
+                        transferred = True
+                        break
             except (_RetryableError, TimeoutError, aiohttp.ClientError) as exc:
                 attempt += 1
                 last_error = exc
                 cap = self._pool.penalise(host) if isinstance(exc, TimeoutError) else self._pool.host_cap(host)
                 self._warn(
                     "%s: network error (%s), attempt %d/%d (cap %d)",
-                    host or post.file_url,
+                    host or url,
                     exc,
                     attempt,
                     MAX_ATTEMPTS,
                     cap,
                 )
                 await asyncio.sleep(_backoff(attempt - 1))
+                continue
+
+            if retry_pause is not None:
+                rate_attempts += 1
+                last_error = _RetryableError("HTTP 429")
+                await asyncio.sleep(retry_pause)
 
         if not transferred:
+            if active_parts is not None:
+                active_parts.discard(tmp_path)
             return FAILED, str(last_error) if last_error else "net-error", None
 
         # Post-processing runs *outside* the network pool guard so Pillow pHash
         # decoding and disk renames never occupy a download slot.
         if self._max_bytes is not None and size > self._max_bytes:
+            if active_parts is not None:
+                active_parts.discard(tmp_path)
             await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
             return FAILED, f"exceeds --max-size-mb ({size} bytes)", None
         if size == 0:
+            if active_parts is not None:
+                active_parts.discard(tmp_path)
             await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
             return FAILED, "empty file", None
 
         phash = await asyncio.to_thread(phash_of_file, tmp_path) if self._dedup else None
-        if phash is not None and self._is_duplicate_picture(phash, post.uid):
-            await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
-            return DUPLICATE, None, None
+        reserved_phash = False
+        if phash is not None:
+            async with self._phash_lock:
+                if self._is_duplicate_picture(phash, post.uid):
+                    if active_parts is not None:
+                        active_parts.discard(tmp_path)
+                    await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
+                    return DUPLICATE, None, None
+                self._remember_phash(post.uid, phash)
+                reserved_phash = True
 
-        await asyncio.to_thread(os.replace, tmp_path, final_path)
+        try:
+            await asyncio.to_thread(os.replace, tmp_path, final_path)
+        except BaseException:
+            if reserved_phash and self._phashes is not None:
+                with suppress(ValueError):
+                    self._phashes.remove((post.uid, phash))
+            raise
+        if active_parts is not None:
+            active_parts.discard(tmp_path)
         sha256 = digest.hexdigest() if digest else None
         if self._sidecar:
             await asyncio.to_thread(
@@ -1001,15 +1132,17 @@ class Downloader:
             time.time(),
         )
 
-    async def _cleanup_parts(self, provider: Provider) -> None:
-        base = self._out_root / provider.key
+    @staticmethod
+    async def _cleanup_active_parts(parts: set[Path]) -> None:
+        if not parts:
+            return
+        pending = list(parts)
+        parts.clear()
 
         def cleanup() -> None:
-            if not base.is_dir():
-                return
-            for part in base.rglob(".*.part"):
+            for part in pending:
                 try:
-                    part.unlink()
+                    part.unlink(missing_ok=True)
                 except OSError:
                     LOG.debug("could not remove %s", part)
 
@@ -1036,7 +1169,13 @@ class Downloader:
         max_pages = max(10, (limit + per_page - 1) // per_page + 20)
         page = 1
         while len(todo) < limit and page <= max_pages:
-            result = await client.search(provider.key, tags, page, per_page, order)
+            try:
+                result = await client.search(provider.key, tags, page, per_page, order)
+            except ProviderError as exc:
+                if page > 1 and "HTTP 404" in str(exc):
+                    LOG.debug("%s: page %d returned 404, treating listing as exhausted", provider.key, page)
+                    break
+                raise
             for post in result.posts:
                 if post.uid in seen:
                     continue
@@ -1085,6 +1224,7 @@ class Downloader:
 
         processed = downloaded_n = skipped_n = failed_n = duplicates_n = blocked_n = 0
         batch_meta: list[tuple] = []
+        active_parts: set[Path] = set()
 
         async def monitor() -> None:
             nonlocal failed_n
@@ -1112,7 +1252,6 @@ class Downloader:
             if status == DOWNLOADED:
                 downloaded_n += 1
                 if meta is not None:
-                    self._remember_phash(str(meta[0]), meta[13])
                     batch_meta.append(meta)
                     if len(batch_meta) >= BATCH_SIZE:
                         await self._flush(batch_meta)
@@ -1124,6 +1263,7 @@ class Downloader:
                 blocked_n += 1
             else:
                 failed_n += 1
+                self._failure_count += 1
             if active_bar is not None:
                 if own_bar:
                     active_bar.update_aggregate(processed, downloaded_n, skipped_n, failed_n, duplicates_n, blocked_n)
@@ -1136,19 +1276,32 @@ class Downloader:
             if own_bar and self._adaptive and len(todo) > self._requested_concurrency
             else None
         )
+        parts_token = _ACTIVE_PARTS.set(active_parts)
+        tasks = [asyncio.create_task(worker(post)) for post in todo]
         try:
-            results = await asyncio.gather(*(worker(post) for post in todo))
+            results = await asyncio.gather(*tasks)
+        except asyncio.CancelledError:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if batch_meta:
+                with suppress(BaseException):
+                    await asyncio.shield(self._flush(batch_meta))
+            raise
         finally:
+            _ACTIVE_PARTS.reset(parts_token)
             if monitor_task is not None:
                 monitor_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await monitor_task
             if batch_meta:
-                await self._flush(batch_meta)
+                with suppress(BaseException):
+                    await asyncio.shield(self._flush(batch_meta))
             if own_bar and active_bar is not None:
                 active_bar.stop()
                 self._bar = None
-            await self._cleanup_parts(provider)
+            await self._cleanup_active_parts(active_parts)
 
         failures_batch: list[tuple] = []
         for (status, error, _meta), post in zip(results, todo, strict=True):
@@ -1185,8 +1338,10 @@ def _backoff(attempt: int) -> float:
     return min(0.4 * (2**attempt), 4.0)
 
 
-def _retry_after(raw: str | None) -> float:
-    try:
-        return min(max(float(raw or 2.0), 0.5), 8.0)
-    except (TypeError, ValueError):
-        return 2.0
+def _retry_after(raw: str | None, attempt: int = 0) -> float:
+    if raw:
+        try:
+            return min(max(float(raw), 0.5), 30.0)
+        except (TypeError, ValueError):
+            pass
+    return min(2.0 * (2**attempt), 16.0)

@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import socket
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -157,12 +158,26 @@ def load_credentials(env_file: str | Path | None = None) -> dict[str, ProviderCr
     credentials: dict[str, ProviderCredentials] = {}
     for key in PROVIDERS:
         prefix = credential_prefix(key)
+        api_key = _env_or_dotenv(f"{prefix}_API_KEY", dotenv)
+        user_id = _env_or_dotenv(f"{prefix}_USER_ID", dotenv)
+        login = _env_or_dotenv(f"{prefix}_LOGIN", dotenv)
+        if key == "e926":
+            api_key = api_key or _env_or_dotenv("E621_API_KEY", dotenv)
+            login = login or _env_or_dotenv("E621_LOGIN", dotenv)
+        elif key == "zerochan":
+            login = login or _env_or_dotenv("ZEROCHAN_USERNAME", dotenv)
         credentials[key] = ProviderCredentials(
-            api_key=_env_or_dotenv(f"{prefix}_API_KEY", dotenv),
-            user_id=_env_or_dotenv(f"{prefix}_USER_ID", dotenv),
-            login=_env_or_dotenv(f"{prefix}_LOGIN", dotenv),
+            api_key=api_key,
+            user_id=user_id,
+            login=login,
         )
     return credentials
+
+
+def load_zerochan_username(env_file: str | Path | None = None) -> str:
+    """Return configured ZEROCHAN_USERNAME for User-Agent identification."""
+    dotenv = _load_merged_dotenv(env_file)
+    return _env_or_dotenv("ZEROCHAN_USERNAME", dotenv)
 
 
 def is_local_proxy_reachable(proxy: str, timeout: float = 0.4) -> bool:
@@ -174,12 +189,12 @@ def is_local_proxy_reachable(proxy: str, timeout: float = 0.4) -> bool:
     """
     try:
         parts = urlsplit(proxy)
+        host = (parts.hostname or "").lower()
+        port = parts.port
     except ValueError:
         return True
-    host = (parts.hostname or "").lower()
     if host not in _LOCAL_PROXY_HOSTS:
         return True
-    port = parts.port
     if port is None:
         return True
     try:
@@ -230,13 +245,28 @@ def load_config() -> dict[str, str]:
         return {}
 
 
-def save_config(values: dict[str, str]) -> None:
-    path = config_path()
+def atomic_write_text(path: Path, text: str, *, prefix: str | None = None) -> Path:
+    """Write UTF-8 text atomically via temp file, fsync, and os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Write to a temp file so a crash never truncates the live config.
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(values, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    handle, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=prefix or f".{path.name}-",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+    return path
+
+
+def save_config(values: dict[str, str]) -> None:
+    atomic_write_text(config_path(), json.dumps(values, ensure_ascii=False, indent=2) + "\n", prefix=".config-")
 
 
 def get_setting(name: str) -> str:

@@ -31,7 +31,7 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .media import VIDEO_DIR, layout_paths, media_subdir
+from .media import GIF_DIR, VIDEO_DIR, is_gif_extension, is_video_extension, layout_paths
 
 LOG = logging.getLogger(__name__)
 
@@ -40,7 +40,8 @@ LOG = logging.getLogger(__name__)
 #: are included because the current layout also writes ``<out_root>/<rating>/``
 #: for a file whose shape fits neither window — without them a second run would
 #: mistake that folder for an old source tree.
-LAYOUT_DIRS = frozenset({"wallpapers", "avatars", "videos", "safe", "suggestive", "nsfw"})
+LAYOUT_DIRS = frozenset({"wallpapers", "avatars", "videos", "gifs", "safe", "suggestive", "nsfw"})
+_RATING_DIRS = frozenset({"safe", "suggestive", "nsfw"})
 
 #: Ratio windows for "wallpaper" and "avatar", matching ``bdl.filters``. Kept as
 #: plain numbers so this module imports without the filter stack.
@@ -129,16 +130,12 @@ def _source_parts(path: Path, out_root: Path) -> tuple[str, str] | None:
 
 
 def _kind_for(path: Path, rating_dir: str) -> str:
-    """The destination bucket for a media file.
-
-    A film has no shape to classify — it belongs in the ``videos`` root, which
-    :func:`~bdl.media.layout_paths` derives from the extension alone. The name
-    is returned rather than an empty string so the summary counts it under
-    ``videos`` instead of lumping it in with the unclassifiable shapes.
-    """
+    """The destination bucket for a media file."""
     del rating_dir
-    if media_subdir(path.suffix):
+    if is_video_extension(path.suffix):
         return VIDEO_DIR
+    if is_gif_extension(path.suffix):
+        return GIF_DIR
     return classify(image_aspect(path))
 
 
@@ -163,9 +160,34 @@ def _targets(out_root: Path, rating_dir: str, kind: str, name: str, ext: str) ->
     return media_dir / name, sidecar_dir / f"{name}.json"
 
 
+def _is_gif_or_gif_sidecar(path: Path) -> bool:
+    if is_gif_extension(path.suffix):
+        return True
+    if path.suffix == ".json":
+        owner = _sidecar_owner(path)
+        return owner is not None and is_gif_extension(owner.suffix)
+    return False
+
+
+def _rating_for_layout_gif(path: Path, root: Path) -> str | None:
+    try:
+        parts = path.relative_to(root).parts
+    except ValueError:
+        return None
+    if not parts:
+        return None
+    if parts[0] in _RATING_DIRS:
+        return parts[0]
+    if parts[0] in {"wallpapers", "avatars"} and len(parts) >= 2 and parts[1] in _RATING_DIRS:
+        return parts[1]
+    return None
+
+
 def build_plan(out_root: Path) -> MigrationPlan:
     """Walk every old ``<out_root>/<source>/`` tree and plan the moves.
 
+    Also relocates already-downloaded ``.gif`` files (and their sidecars) out of
+    ``wallpapers/``, ``avatars/``, and root rating buckets into ``gifs/<rating>/``.
     Nothing is written and no image is opened twice: this is both the dry run
     and the first half of a real one.
     """
@@ -173,19 +195,39 @@ def build_plan(out_root: Path) -> MigrationPlan:
     if not out_root.is_dir():
         return plan
     root = Path(out_root)
-    for source_dir in sorted(path for path in root.iterdir() if path.is_dir()):
-        if source_dir.name in LAYOUT_DIRS:
+    for top_dir in sorted(path for path in root.iterdir() if path.is_dir()):
+        if top_dir.name in {VIDEO_DIR, GIF_DIR}:
             continue
-        for path in sorted(source_dir.rglob("*")):
+        is_current_layout = top_dir.name in LAYOUT_DIRS
+        for path in sorted(top_dir.rglob("*")):
             if not path.is_file():
                 continue
             if path.name.startswith("."):
                 # In-flight ``.part`` files and other dotfiles are not ours.
-                plan.skipped.append((path, "temporary file"))
+                if not is_current_layout:
+                    plan.skipped.append((path, "temporary file"))
+                continue
+            if is_current_layout:
+                if _is_gif_or_gif_sidecar(path):
+                    rating_dir = _rating_for_layout_gif(path, root)
+                    if rating_dir is not None:
+                        _plan_layout_gif(plan, path, root, rating_dir)
                 continue
             _plan_one(plan, path, root)
     _flag_conflicts(plan)
     return plan
+
+
+def _plan_layout_gif(plan: MigrationPlan, path: Path, root: Path, rating_dir: str) -> None:
+    if path.suffix == ".json":
+        owner = _sidecar_owner(path)
+        if owner is None:
+            return
+        _, sidecar_target = _targets(root, rating_dir, GIF_DIR, owner.name, owner.suffix)
+        plan.moves.append(Move(path, sidecar_target, GIF_DIR, reason="sidecar"))
+        return
+    media_target, _ = _targets(root, rating_dir, GIF_DIR, path.name, path.suffix)
+    plan.moves.append(Move(path, media_target, GIF_DIR, reason="media"))
 
 
 def _plan_one(plan: MigrationPlan, path: Path, root: Path) -> None:

@@ -18,11 +18,9 @@ half-written list that silently drops half the exclusions.
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 from pathlib import Path
 
-from .config import xdg_config_home
+from .config import atomic_write_text, xdg_config_home
 from .filters import AI_ART_TAGS
 from .tags.families import expand_blacklist_tags
 
@@ -98,19 +96,8 @@ def save_user_blacklist(tags: set[str], path: Path | str | None = None) -> Path:
     write cannot destroy the previous list.
     """
     file_path = Path(path).expanduser() if path else default_blacklist_path()
-    file_path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps({"tags": sorted(tags)}, ensure_ascii=False, indent=2) + "\n"
-    handle, tmp_name = tempfile.mkstemp(dir=str(file_path.parent), prefix=".blacklist-", suffix=".tmp")
-    try:
-        with os.fdopen(handle, "w", encoding="utf-8") as stream:
-            stream.write(payload)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(tmp_name, file_path)
-    except BaseException:
-        Path(tmp_name).unlink(missing_ok=True)
-        raise
-    return file_path
+    return atomic_write_text(file_path, payload, prefix=".blacklist-")
 
 
 def load_blacklist(path: Path | str | None = None) -> set[str]:

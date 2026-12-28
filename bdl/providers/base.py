@@ -10,10 +10,11 @@ Shapes:
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import quote, quote_plus
+from urllib.parse import parse_qsl, quote, quote_plus, urlencode, urlsplit, urlunsplit
 
 from ..models import Post
 
@@ -32,6 +33,8 @@ _ZEROCHAN_STATIC = "https://static.zerochan.net"
 
 #: The boards answer a failed search with HTTP 200 and this envelope.
 _XML_ERROR_RE = re.compile(r"<response[^>]*reason=\"([^\"]*)\"", re.IGNORECASE)
+#: Moebooru API 1.13.0 expects a 40-char hex SHA1 ``password_hash`` when authenticated.
+_MOEBOORU_SHA1_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 
 class ProviderError(RuntimeError):
@@ -63,6 +66,8 @@ class QueryPlan:
     #: Tags left out of the request because the board would have rejected the
     #: query outright; reported to the user instead of silently vanishing.
     dropped_tags: int = 0
+    #: Extra tags dropped from the server query that must be enforced locally.
+    extra_tag_filter: tuple[str, ...] = ()
 
 
 def _absolute(base: str, value: str | None) -> str | None:
@@ -117,9 +122,25 @@ def _drop_meta_tags(tags: str) -> tuple[str, frozenset[str]]:
     return " ".join(kept), frozenset(ratings)
 
 
-def _score_key(post: Post) -> tuple[int, str]:
-    """Sort by score, best first; posts without a score sink to the bottom."""
-    return (-(post.score or 0), post.uid)
+#: Query parameters carrying credentials that must never appear in logs.
+_SECRET_QUERY_KEYS = frozenset({"api_key", "user_id", "password_hash"})
+
+
+def redact_url(url: str) -> str:
+    """Mask credential query parameters before logging or formatting errors."""
+    if not url or "?" not in url:
+        return url
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    if not parts.query:
+        return url
+    pairs = parse_qsl(parts.query, keep_blank_values=True)
+    if not any(key.lower() in _SECRET_QUERY_KEYS for key, _ in pairs):
+        return url
+    redacted = [(key, "***" if key.lower() in _SECRET_QUERY_KEYS else val) for key, val in pairs]
+    return urlunsplit(parts._replace(query=urlencode(redacted)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +164,22 @@ class Provider:
     extra_ok_statuses: frozenset[int] = frozenset()
     #: Request headers this board needs beyond the client's defaults.
     headers: tuple[tuple[str, str], ...] = ()
+    #: Maximum tags accepted in a single API query (0 = unlimited).
+    max_query_tags: int = 0
+    #: Maximum posts per page accepted by the board's API.
+    max_posts_per_page: int = 100
+
+    def effective_max_tags(self, creds: dict[str, str] | None = None) -> int:
+        """Effective per-query tag limit for this board given current credentials."""
+        c = creds or {}
+        if self.key == "gelbooru":
+            return 0 if c.get("api_key", "").strip() else (self.max_query_tags or 2)
+        if self.kind == "danbooru":
+            override = os.getenv("DANBOORU_MAX_TAGS", "").strip()
+            if override.isdigit() and int(override) > 0:
+                return int(override)
+            return self.max_query_tags or 2
+        return self.max_query_tags
 
     @property
     def label(self) -> str:
@@ -153,9 +190,9 @@ class Provider:
         url = self.popular_endpoint
         api_key = creds.get("api_key", "").strip()
         login = creds.get("login", "").strip()
-        if api_key and login:
+        if login and _MOEBOORU_SHA1_RE.match(api_key):
             separator = "&" if "?" in url else "?"
-            url += f"{separator}login={quote_plus(login)}&api_key={quote_plus(api_key)}"
+            url += f"{separator}login={quote_plus(login)}&password_hash={quote_plus(api_key)}"
         return url
 
     def request_headers(self) -> dict[str, str]:
@@ -163,79 +200,160 @@ class Provider:
         return dict(self.headers)
 
     # -- URL ----------------------------------------------------------------
-    def query_plan(self, tags: str, order: str = "") -> QueryPlan:
+    def query_plan(self, tags: str, order: str = "", creds: dict[str, str] | None = None) -> QueryPlan:
         """Decide what the request says and who ends up doing the ranking.
 
         Only the first page carries any weight on the boards this class cannot
         sort through the request itself; both facts travel together in the plan
         so the caller never has to re-derive one from the other.
         """
-        if order != "top":
-            if self.kind == "moebooru":
-                # Even without a "top", rating: tags cost a slot, and more than
-                # six plain tags is an outright error, so the same local
-                # handling applies; the tags the user typed are never silently
-                # dropped without being counted.
-                plain, ratings = _drop_meta_tags(tags)
-                kept = plain.split()[:MOEBOORU_MAX_TAGS]
-                dropped = max(0, len(plain.split()) - MOEBOORU_MAX_TAGS)
-                if ratings or dropped:
+        max_tags = self.effective_max_tags(creds)
+
+        if self.kind == "moebooru":
+            limit_n = max_tags or MOEBOORU_MAX_TAGS
+            plain, ratings = _drop_meta_tags(tags)
+            words = plain.split()
+            rating_tokens = [f"rating:{r}" for r in sorted(ratings)]
+
+            if order != "top":
+                kept = words[:limit_n]
+                extra = tuple(words[limit_n:])
+                if rating_tokens and len(kept) + len(rating_tokens) <= limit_n:
+                    return QueryPlan(
+                        tags=" ".join([*kept, *rating_tokens]),
+                        rating_filter=ratings,
+                        dropped_tags=len(extra),
+                        extra_tag_filter=extra,
+                    )
+                if ratings or extra:
                     return QueryPlan(
                         tags=" ".join(kept),
                         rating_filter=ratings,
-                        dropped_tags=dropped,
+                        dropped_tags=len(extra),
+                        extra_tag_filter=extra,
                     )
-            return QueryPlan(tags=tags)
+                return QueryPlan(tags=tags)
 
-        if self.kind == "moebooru":
-            plain, ratings = _drop_meta_tags(tags)
-            if len(plain.split()) < MOEBOORU_MAX_TAGS:
+            if len(words) < limit_n:
+                if rating_tokens and len(words) + len(rating_tokens) + 1 <= limit_n:
+                    return QueryPlan(
+                        tags=" ".join([*words, *rating_tokens, "order:score"]).strip(),
+                        board_sorted=True,
+                        rating_filter=ratings,
+                    )
                 return QueryPlan(
                     tags=f"{plain} order:score".strip(),
                     board_sorted=True,
                     rating_filter=ratings,
                 )
-            words = plain.split()
-            kept = words[:MOEBOORU_MAX_TAGS]
+            kept = words[:limit_n]
+            extra = tuple(words[limit_n:])
             return QueryPlan(
                 tags=" ".join(kept),
                 client_sort="score",
                 rating_filter=ratings,
                 single_page=True,
-                dropped_tags=max(0, len(words) - MOEBOORU_MAX_TAGS),
+                dropped_tags=len(extra),
+                extra_tag_filter=extra,
             )
 
         if self.kind == "zerochan":
-            # Zerochan ranks by popularity with ``s=fav``; there is no rating
-            # scale on the site at all.
-            return QueryPlan(tags=tags, sort_param="&s=fav", board_sorted=True)
+            raw_tags = tags.strip()
+            if "," in raw_tags:
+                parts = [p.strip() for p in raw_tags.split(",") if p.strip()]
+                sep = ","
+            else:
+                parts = raw_tags.split()
+                sep = " "
+            kept_parts = parts[:max_tags] if max_tags > 0 else parts
+            extra_parts = tuple(parts[max_tags:]) if max_tags > 0 else ()
+            clamped = sep.join(kept_parts)
+            if order == "top":
+                return QueryPlan(
+                    tags=clamped,
+                    sort_param="&s=fav",
+                    board_sorted=True,
+                    dropped_tags=len(extra_parts),
+                    extra_tag_filter=extra_parts,
+                )
+            return QueryPlan(
+                tags=clamped,
+                dropped_tags=len(extra_parts),
+                extra_tag_filter=extra_parts,
+            )
 
         if self.kind == "danbooru":
-            # Danbooru /posts.json ranks via ``order:score`` inside ``tags=``.
+            limit_n = max_tags or 2
             tokens = tags.split()
             has_order = any(tok.lower().startswith("order:") for tok in tokens)
-            ranked = tags if has_order else f"{tags} order:score".strip()
-            return QueryPlan(tags=ranked, board_sorted=True)
+            if order == "top" and not has_order:
+                if len(tokens) < limit_n:
+                    return QueryPlan(tags=f"{tags} order:rank".strip(), board_sorted=True)
+                kept = tokens[:limit_n]
+                extra = tuple(tokens[limit_n:])
+                return QueryPlan(
+                    tags=" ".join(kept),
+                    client_sort="score",
+                    single_page=True,
+                    dropped_tags=len(extra),
+                    extra_tag_filter=extra,
+                )
+            kept = tokens[:limit_n] if limit_n > 0 else tokens
+            extra = tuple(tokens[limit_n:]) if limit_n > 0 else ()
+            return QueryPlan(
+                tags=" ".join(kept),
+                board_sorted=(order == "top" and has_order),
+                dropped_tags=len(extra),
+                extra_tag_filter=extra,
+            )
 
-        if self.key == "xbooru":
-            # Xbooru (Gelbooru 0.2) returns HTTP 404 on &sort=score:desc;
-            # sorting must be passed as the ``sort:score:desc`` meta-tag.
-            tokens = tags.split()
-            has_sort = any(tok.lower().startswith("sort:") for tok in tokens)
-            ranked = tags if has_sort else f"{tags} sort:score:desc".strip()
-            return QueryPlan(tags=ranked, board_sorted=True)
+        tokens = tags.split()
+        if order != "top":
+            if max_tags > 0 and len(tokens) > max_tags:
+                return QueryPlan(
+                    tags=" ".join(tokens[:max_tags]),
+                    dropped_tags=len(tokens) - max_tags,
+                    extra_tag_filter=tuple(tokens[max_tags:]),
+                )
+            return QueryPlan(tags=tags)
 
-        return QueryPlan(tags=tags, sort_param="&sort=score:desc", board_sorted=True)
+        # Gelbooru-family DAPI ignores `&sort=score:desc` as a URL parameter;
+        # sorting must travel inside `tags=` as the `sort:score:desc` meta-tag.
+        has_sort = any(tok.lower().startswith("sort:") for tok in tokens)
+        if has_sort:
+            kept = tokens[:max_tags] if max_tags > 0 else tokens
+            extra = tuple(tokens[max_tags:]) if max_tags > 0 else ()
+            return QueryPlan(
+                tags=" ".join(kept),
+                board_sorted=True,
+                dropped_tags=len(extra),
+                extra_tag_filter=extra,
+            )
+        if max_tags > 0 and len(tokens) >= max_tags:
+            kept = tokens[:max_tags]
+            extra = tuple(tokens[max_tags:])
+            return QueryPlan(
+                tags=" ".join(kept),
+                client_sort="score",
+                single_page=True,
+                dropped_tags=len(extra),
+                extra_tag_filter=extra,
+            )
+        ranked = " ".join([*tokens, "sort:score:desc"])
+        return QueryPlan(tags=ranked, board_sorted=True)
 
     def build_url(self, tags: str, page: int, limit: int, creds: dict[str, str], order: str = "") -> str:
-        plan = self.query_plan(tags, order)
+        plan = self.query_plan(tags, order, creds)
+        clamped_limit = min(max(limit, 1), self.max_posts_per_page)
 
         if self.kind == "moebooru":
-            url = f"{self.endpoint}?tags={quote_plus(plan.tags)}&page={max(page, 1)}&limit={limit}{plan.sort_param}"
+            url = f"{self.endpoint}?tags={quote_plus(plan.tags)}&page={max(page, 1)}&limit={clamped_limit}{plan.sort_param}"
+            # Per Moebooru API 1.13.0, read-only GETs need no auth; only send
+            # login + password_hash when a valid 40-char hex SHA1 hash is configured.
             api_key = creds.get("api_key", "").strip()
             login = creds.get("login", "").strip()
-            if api_key and login:
-                url += f"&login={quote_plus(login)}&api_key={quote_plus(api_key)}"
+            if login and _MOEBOORU_SHA1_RE.match(api_key):
+                url += f"&login={quote_plus(login)}&password_hash={quote_plus(api_key)}"
             return url
 
         if self.kind == "zerochan":
@@ -250,25 +368,18 @@ class Provider:
             else:
                 query = ",".join(raw_tags.split())
             base = f"{self.endpoint}/{quote(query, safe=',+')}" if query else self.endpoint
-            return f"{base}?json&p={max(page, 1)}&l={limit}{plan.sort_param}"
+            return f"{base}?json&p={max(page, 1)}&l={clamped_limit}{plan.sort_param}"
 
         if self.kind == "danbooru":
-            # Danbooru pages are 1-based; without login + api_key it enforces a
-            # strict 2-tag limit (a 3rd tag like order:score returns HTTP 422).
             api_key = creds.get("api_key", "").strip()
             login = creds.get("login", "").strip()
-            effective_tags = plan.tags
-            if not (api_key and login):
-                words = effective_tags.split()
-                if len(words) > 2:
-                    effective_tags = " ".join(words[:2])
-            url = f"{self.endpoint}?tags={quote_plus(effective_tags)}&limit={limit}&page={max(page, 1)}{plan.sort_param}"
+            url = f"{self.endpoint}?tags={quote_plus(plan.tags)}&limit={clamped_limit}&page={max(page, 1)}{plan.sort_param}"
             if api_key and login:
                 url += f"&login={quote_plus(login)}&api_key={quote_plus(api_key)}"
             return url
 
         offset = max(page - 1 + self.page_base, 0)
-        url = f"{self.endpoint}&tags={quote_plus(plan.tags)}&{self.page_param}={offset}&limit={limit}{plan.sort_param}"
+        url = f"{self.endpoint}&tags={quote_plus(plan.tags)}&{self.page_param}={offset}&limit={clamped_limit}{plan.sort_param}"
         api_key = creds.get("api_key", "").strip()
         if not api_key or self.auth_style == "none":
             return url
@@ -297,10 +408,15 @@ class Provider:
             # text — an abusive-paging notice, an offline API, a bad tag.
             raise ProviderError(f"{self.title}: {_xml_error(payload) or payload[:200]}")
         if isinstance(payload, dict):
+            if payload.get("success") is False:
+                reason = payload.get("reason") or payload.get("message") or payload.get("error") or "request failed"
+                raise ProviderError(f"{self.title}: {reason}")
             for field in self._ITEMS_FIELDS:
                 value = payload.get(field)
                 if isinstance(value, list):
                     return value
+            if "@attributes" in payload:
+                return []
             # A single-record answer is still one post.
             return [payload]
         if isinstance(payload, list):
@@ -352,8 +468,9 @@ class Provider:
         explicit = _absolute(self.base_url, item.get("file_url"))
         directory = item.get("directory")
         image = item.get("image")
+        has_dir = directory is not None and str(directory) != ""
         file_url = explicit or (
-            f"{self.base_url.rstrip('/')}/images/{directory}/{image}" if directory and image else None
+            f"{self.base_url.rstrip('/')}/images/{directory}/{image}" if has_dir and image else None
         )
         if not file_url:
             return None

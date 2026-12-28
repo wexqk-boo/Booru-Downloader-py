@@ -12,6 +12,7 @@ SIDECAR_DIR = "json"
 #: ratio is a still-image notion, and a 16:9 clip buried in ``wallpapers/`` is
 #: not where anyone looks for footage.
 VIDEO_DIR = "videos"
+GIF_DIR = "gifs"
 
 VIDEO_EXTENSIONS = frozenset({".mp4", ".webm", ".mov", ".avi", ".mkv", ".flv", ".m4v", ".wmv"})
 ANIMATION_EXTENSIONS = frozenset({".gif"})
@@ -20,8 +21,8 @@ ANIMATION_EXTENSIONS = frozenset({".gif"})
 # lists every alias in the wild. "s" is safe on e621 but sensitive on Danbooru;
 # we follow e621 because that is where the single-letter form comes from.
 SAFE_RATINGS = frozenset({"safe", "s", "general", "g"})
-SUGGESTIVE_RATINGS = frozenset({"questionable", "q", "sensitive"})
-NSFW_RATINGS = frozenset({"explicit", "e"})
+SUGGESTIVE_RATINGS = frozenset({"questionable", "q", "sensitive", "suggestive"})
+NSFW_RATINGS = frozenset({"explicit", "e", "nsfw"})
 
 RATING_BUCKETS: dict[str, frozenset[str]] = {
     "safe": SAFE_RATINGS,
@@ -52,14 +53,18 @@ def is_video_extension(ext: str) -> bool:
     return ext.lower() in VIDEO_EXTENSIONS
 
 
-def media_subdir(ext: str) -> str:
-    """``videos`` for a film, else ``""``.
+def is_gif_extension(ext: str) -> bool:
+    """True when this extension names an animated GIF."""
+    return ext.lower() in ANIMATION_EXTENSIONS
 
-    Films used to sit in a ``videos/`` subfolder of the rating bucket; they now
-    get a root folder of their own (see :func:`layout_paths`). The name is kept
-    because it doubles as the marker for "this is a film".
-    """
-    return VIDEO_DIR if is_video_extension(ext) else ""
+
+def media_subdir(ext: str) -> str:
+    """``videos`` for a film, ``gifs`` for a GIF, else ``""``."""
+    if is_video_extension(ext):
+        return VIDEO_DIR
+    if is_gif_extension(ext):
+        return GIF_DIR
+    return ""
 
 
 def _strip_query(url: str) -> str:
@@ -94,6 +99,8 @@ def media_kind(post: Post, aspect_range: tuple[float, float] | None = None, ext:
     """
     if is_video_extension(ext) or (not ext and post.file_url and is_video(post.file_url)):
         return ""
+    if is_gif_extension(ext) or (not ext and post.file_url and is_animation(post.file_url)):
+        return ""
     if aspect_range == (1.5, 1.8):
         return "wallpapers"
     if aspect_range == (0.6, 1.05):
@@ -126,6 +133,9 @@ def layout_paths(
     """
     if is_video_extension(ext):
         bucket_dir = out_root / VIDEO_DIR / rating_bucket(rating)
+        return bucket_dir, bucket_dir / SIDECAR_DIR
+    if is_gif_extension(ext):
+        bucket_dir = out_root / GIF_DIR / rating_bucket(rating)
         return bucket_dir, bucket_dir / SIDECAR_DIR
     base = out_root / kind if kind else out_root
     bucket_dir = base / rating_bucket(rating)
